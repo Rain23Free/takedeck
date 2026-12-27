@@ -13,6 +13,7 @@ mod mixer;
 mod netvideo;
 mod ptz;
 mod settings;
+mod social;
 mod sources;
 mod streamcfg;
 mod web;

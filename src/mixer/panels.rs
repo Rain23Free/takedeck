@@ -127,6 +127,29 @@ impl MixerApp {
                     self.tools.show_stats = true;
                     ui.close();
                 }
+                if ui.button("Datenquellen …").clicked() {
+                    self.data.show = true;
+                    ui.close();
+                }
+                if ui.button("Titel-Designer …").on_hover_text("Bearbeitet den eigenen Titel in der Vorschau – sonst wird ein neuer angelegt").clicked() {
+                    let own = self.preview.filter(|id| self.inputs.iter().any(|i| i.id == *id && matches!(i.kind, SourceKind::Design { .. })));
+                    match own.or_else(|| self.inputs.iter().find(|i| matches!(i.kind, SourceKind::Design { .. })).map(|i| i.id)) {
+                        Some(id) => {
+                            self.designing = Some(id);
+                            self.designer_state = Default::default();
+                        }
+                        None => self.make_choice(Choice::Design),
+                    }
+                    ui.close();
+                }
+                if ui.button("Einblendungs-Kanäle …").clicked() {
+                    self.open_overlay_cfg(0);
+                    ui.close();
+                }
+                if ui.button("Zuschauer-Kommentare …").clicked() {
+                    self.social.show = true;
+                    ui.close();
+                }
                 if ui.button("Medien umwandeln …").clicked() {
                     self.conv.show_convert = true;
                     ui.close();
@@ -276,8 +299,44 @@ impl MixerApp {
         if self.recording.is_some() || matches!(self.stream, StreamState::Live(_)) {
             sub = format!("LIVE  •  {sub}");
         }
+        const VIEWS: [&str; 5] = ["Sendung", "wie Ausgabe-Fenster A", "wie Ausgabe-Fenster B", "Multiansicht 1", "Multiansicht 2"];
+        if self.program_view > 0 {
+            sub = format!("zeigt: {}  •  {sub}", VIEWS[self.program_view.min(4)]);
+        }
         Self::header(ui, hr, "Sendung", &sub, col);
-        self.draw_program(ui.painter(), view, 0xFFFF);
+        match self.program_view {
+            0 => self.draw_program(ui.painter(), view, 0xFFFF),
+            v @ (1 | 2) => {
+                let c = self.settings.fullscreen[v - 1].clone();
+                ui.painter().rect_filled(view, 0.0, Color32::BLACK);
+                self.draw_output_view(&ui.painter().with_clip_rect(view), view, view, c.source, c.input, c.overlays);
+            }
+            v => self.draw_multiview_n(&ui.painter().with_clip_rect(view), view, v - 3),
+        }
+        let gear = Rect::from_min_size(pos2(hr.left() + 92.0, hr.top() + 1.0), vec2(30.0, 22.0));
+        ui.scope_builder(UiBuilder::new().max_rect(gear), |ui| {
+            ui.menu_button(RichText::new("⚙").size(15.0), |ui| {
+                if ui.add_enabled(self.program.is_some(), egui::Button::new("Quellen-Einstellungen …")).on_hover_text("Einstellungen der Quelle, die gerade gesendet wird").clicked() {
+                    self.editing = self.program;
+                    ui.close();
+                }
+                if ui.add_enabled(self.program.is_some(), egui::Button::new("Ton dieser Quelle …")).clicked() {
+                    if let Some(id) = self.program {
+                        self.fx_window = Some(FxTarget::Input(id));
+                    }
+                    ui.close();
+                }
+                ui.separator();
+                ui.label(RichText::new("Dieses Bild zeigt:").small().color(Color32::from_gray(160)));
+                for (k, t) in VIEWS.iter().enumerate() {
+                    if ui.radio_value(&mut self.program_view, k, *t).clicked() {
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Einstellungen zum Sendebild");
+        });
         ui.painter().rect_stroke(view, 6.0, Stroke::new(3.0_f32, col), StrokeKind::Outside);
         self.program_rect = view;
 
@@ -356,10 +415,41 @@ impl MixerApp {
         // hand lever
         let rest = ui.available_height() - 40.0;
         let th = rest.clamp(60.0, 180.0);
-        let (tr, resp) = ui.allocate_exact_size(vec2(w, th), Sense::click_and_drag());
+        let lw = (w * 0.42).max(56.0);
+        let (row, _) = ui.allocate_exact_size(vec2(w, th), Sense::hover());
+        let tr = Rect::from_min_size(row.min, vec2(lw, th));
+        let resp = ui.interact(tr, ui.id().with("lever"), Sense::click_and_drag());
+        // overlay keys 1-8 beside the lever: preview source on / channel off; right click = settings
+        let gx = tr.right() + 6.0;
+        let bw = ((row.right() - gx - 4.0) / 2.0).max(20.0);
+        let bh = ((th - 3.0 * 4.0) / 4.0).clamp(16.0, 34.0);
+        for n in 0..8 {
+            let r = Rect::from_min_size(pos2(gx + (n % 2) as f32 * (bw + 4.0), row.top() + (n / 2) as f32 * (bh + 4.0)), vec2(bw, bh));
+            let on = self.overlays[n].id.is_some();
+            let leaving = self.overlays[n].leaving.is_some();
+            let tip = match self.overlays[n].id {
+                Some(id) => format!("Einblendung {}: „{}“ – Klick nimmt sie heraus.\nRechtsklick: Einstellungen dieses Kanals", n + 1, self.name_of(Some(id))),
+                None => format!("Einblendung {}: Vorschau-Quelle „{}“ einblenden.\nRechtsklick: Einstellungen dieses Kanals", n + 1, self.name_of(self.preview)),
+            };
+            let fill = if on { Color32::from_rgb(196, 70, 40) } else if leaving { Color32::from_rgb(110, 60, 45) } else { Color32::from_gray(55) };
+            let b = egui::Button::new(RichText::new(format!("E{}", n + 1)).strong().color(Color32::WHITE)).fill(fill).corner_radius(8);
+            let rb = ui.put(r, b).on_hover_text(tip);
+            if rb.clicked() {
+                if on {
+                    self.set_overlay(n, None);
+                } else if let Some(id) = self.preview {
+                    self.set_overlay(n, Some(id));
+                } else {
+                    self.say("Erst eine Quelle in die Vorschau holen.");
+                }
+            }
+            if rb.secondary_clicked() {
+                self.open_overlay_cfg(n);
+            }
+        }
         let p = ui.painter();
         p.rect_filled(tr, 10.0, Color32::from_gray(30));
-        let track = Rect::from_center_size(tr.center(), vec2(10.0, tr.height() - 20.0));
+        let track = Rect::from_center_size(tr.center() + vec2(0.0, 6.0), vec2(10.0, tr.height() - 32.0));
         p.rect_filled(track, 4.0, Color32::from_gray(15));
         let shown = if let Some(a) = &self.auto { ease(((self.now - a.start) / a.dur) as f32) } else { self.tbar };
         let fill = Rect::from_min_max(pos2(track.left(), track.bottom() - track.height() * shown), track.max);
@@ -399,9 +489,10 @@ impl MixerApp {
         let is_prog = s.tally_borders && self.program == Some(id);
         let is_prev = s.tally_borders && s.tally_preview && self.preview == Some(id);
         let state = if is_prog { Some(s.output_col()) } else if is_prev { Some(s.preview_col()) } else { None };
+        let cat = sources::CATEGORY_COLOURS.get(inp.category as usize).filter(|_| inp.category > 0).map(|c| sources::rgb(c.1));
         Frame::new()
-            .fill(card())
-            .stroke(Stroke::new(2.0_f32, state.unwrap_or(Color32::from_gray(60))))
+            .fill(cat.map_or(card(), |c| card().lerp_to_gamma(c, 0.18)))
+            .stroke(Stroke::new(2.0_f32, state.or(cat).unwrap_or(Color32::from_gray(60))))
             .corner_radius(10)
             .inner_margin(Margin::same(5))
             .show(ui, |ui| {
@@ -428,7 +519,7 @@ impl MixerApp {
                     if resp.double_clicked() && s.doubleclick_sendnow {
                         actions.push(Action::Send(id));
                     } else if resp.clicked() {
-                        actions.push(Action::Preview(id));
+                        actions.push(Action::Click(id));
                     }
                     resp.context_menu(|ui| {
                         if ui.button("In die Vorschau").clicked() {

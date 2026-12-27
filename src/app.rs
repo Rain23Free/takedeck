@@ -771,7 +771,7 @@ impl MixerApp {
                         actions.push(Action::Preview(id));
                         ui.close();
                     }
-                    if ui.button("Direkt auf Sendung").clicked() {
+                    if ui.button("Direkt senden (auf Sendung)").clicked() {
                         actions.push(Action::SendNow(id));
                         ui.close();
                     }
@@ -786,7 +786,7 @@ impl MixerApp {
                     }
                 })
                 .map(|_| ());
-                resp.on_hover_text("Klick: in die Vorschau · Doppelklick: direkt senden · Rechtsklick: Menü");
+                resp.on_hover_text("Klick: in die Vorschau · Doppelklick: Direkt senden · Rechtsklick: Menü");
 
                 ui.horizontal(|ui| {
                     if ui.add(small_button("✖", Color32::from_gray(66), 22.0)).on_hover_text("Quelle entfernen").clicked() {
@@ -1111,7 +1111,7 @@ impl MixerApp {
         egui::Window::new("Tastenkürzel").open(&mut open).collapsible(false).show(ctx, |ui| {
             egui::Grid::new("keys").num_columns(2).spacing(vec2(16.0, 6.0)).show(ui, |ui| {
                 for (k, d) in [
-                    ("Leertaste", "Übergang 1 (direkt senden)"),
+                    ("Leertaste", "Übergang 1 (Direkt senden)"),
                     ("Enter", "Harter Schnitt"),
                     ("1 – 9", "Quelle in die Vorschau"),
                     ("B", "Schwarzblende an/aus"),

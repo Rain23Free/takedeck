@@ -97,6 +97,28 @@ pub fn duration(ffmpeg: &str, file: &Path) -> Option<f64> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
+/// Picture size, frame rate and scan type of the first video track, e.g. "1920 × 1080 · 25 B/s · Vollbilder".
+pub fn video_info(ffmpeg: &str, file: &Path) -> Option<String> {
+    let mut cmd = std::process::Command::new(ffprobe_of(ffmpeg));
+    cmd.args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,r_frame_rate,field_order,codec_name", "-of", "default=noprint_wrappers=1"]).arg(file);
+    hide(&mut cmd);
+    let out = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(&format!("{k}=")).map(|v| v.trim().to_string()));
+    let (w, h) = (get("width")?, get("height")?);
+    let fps = get("r_frame_rate").and_then(|r| {
+        let (a, b) = r.split_once('/')?;
+        let (a, b): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
+        (b > 0.0).then(|| a / b)
+    });
+    let scan = match get("field_order").as_deref() {
+        Some("tt") | Some("bb") | Some("tb") | Some("bt") => "Halbbilder",
+        _ => "Vollbilder",
+    };
+    let fps = fps.map_or("?".to_string(), |f| if (f - f.round()).abs() < 0.01 { format!("{f:.0}") } else { format!("{f:.2}") });
+    Some(format!("{w} × {h} · {fps} B/s · {scan} · {}", get("codec_name").unwrap_or_default()))
+}
+
 fn ffprobe_of(ffmpeg: &str) -> String {
     let p = Path::new(ffmpeg);
     match p.parent().filter(|d| !d.as_os_str().is_empty()) {

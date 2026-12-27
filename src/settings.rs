@@ -949,12 +949,18 @@ pub struct Settings {
     pub monitor_volume: f32,
     /// Headphones hear the sum after the sum fader (otherwise before it).
     pub headphones_post: bool,
+    /// Viewer comments: Twitch channel, YouTube broadcast and API key.
+    pub social_twitch: String,
+    pub social_yt_video: String,
+    pub social_yt_key: String,
     /// Sound output by name ("" = Windows standard).
     pub monitor_device: String,
     /// Sound outputs for Bus A … G ("" = off).
     pub bus_devices: Vec<String>,
     /// How overlays come in and go out, and how long that takes.
     pub overlay_anim: usize,
+    /// Own settings of the 8 overlay channels (effect, time, place, look).
+    pub overlay_cfg: Vec<OverlayCfg>,
     pub overlay_ms: u32,
     /// Video for the stinger transition and the moment the picture switches under it.
     pub stinger_path: String,
@@ -1079,9 +1085,13 @@ impl Default for Settings {
             monitor_on: true,
             monitor_volume: 0.8,
             headphones_post: true,
+            social_twitch: String::new(),
+            social_yt_video: String::new(),
+            social_yt_key: String::new(),
             monitor_device: String::new(),
             bus_devices: vec![String::new(); crate::audio::N_BUS],
             overlay_anim: 0,
+            overlay_cfg: vec![OverlayCfg::default(); 8],
             overlay_ms: 300,
             stinger_path: String::new(),
             stinger_cut_ms: 500,
@@ -1132,6 +1142,7 @@ impl Settings {
         let mut s: Settings = serde_json::from_str(text).unwrap_or_default();
         // older settings had 2 sound buses: now there are 7
         s.bus_devices.resize(crate::audio::N_BUS, String::new());
+        s.overlay_cfg.resize(8, OverlayCfg::default());
         // older settings had 4 network outputs: now there are 8
         let defaults = Settings::default();
         while s.outputs.len() < 8 {
@@ -1349,6 +1360,48 @@ fn output_details(ui: &mut Ui, i: usize, o: &mut OutputCfg, advanced: bool, hw_t
         });
     });
 }
+
+/// How one overlay channel shows its source.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayCfg {
+    /// Whole picture, or the own place below.
+    pub fullscreen: bool,
+    /// Index into OV_EFFECTS (0 = as on the page "Bedienung").
+    pub effect: usize,
+    /// Length of the effect (0 = as on the page "Bedienung").
+    pub effect_ms: u32,
+    /// Switch off by itself after this time (0 = stays).
+    pub auto_off_ms: u32,
+    /// Stinger video (0-7) and the moment the overlay switches under it (0 = as set for the stinger).
+    pub stinger: usize,
+    pub stinger_cut_ms: u32,
+    /// 255 = solid.
+    pub alpha: u8,
+    /// Place as part of the picture (left, top, width, height).
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Cut away at left, top, right, bottom (0..0.45).
+    pub crop: [f32; 4],
+    /// Quarter turns clockwise (0-3), mirror left-right / top-bottom.
+    pub turn: u8,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    /// Frame around (thickness in pixels of a 1080 picture, 0 = none), its colour, shadow.
+    pub border: f32,
+    pub border_rgb: [u8; 3],
+    pub shadow: bool,
+}
+
+impl Default for OverlayCfg {
+    fn default() -> Self {
+        OverlayCfg { fullscreen: true, effect: 0, effect_ms: 0, auto_off_ms: 0, stinger: 0, stinger_cut_ms: 0, alpha: 255, x: 0.6, y: 0.06, w: 0.35, h: 0.35, crop: [0.0; 4], turn: 0, flip_h: false, flip_v: false, border: 0.0, border_rgb: [255, 255, 255], shadow: false }
+    }
+}
+
+pub const OV_EFFECTS: [&str; 7] = ["wie unter „Bedienung“", "Weich einblenden", "Sofort (Schnitt)", "Von links hereinschieben", "Von unten hereinschieben", "Heranzoomen", "Stinger-Video"];
 
 pub const OVERLAY_NAMES: [&str; 8] = ["Einblendung 1", "Einblendung 2", "Einblendung 3", "Einblendung 4", "Einblendung 5", "Einblendung 6", "Einblendung 7", "Einblendung 8"];
 
@@ -2393,6 +2446,17 @@ pub fn key_label(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_channels_from_old_settings() {
+        let s = Settings::from_json(r#"{"overlay_ms":400}"#);
+        assert_eq!(s.overlay_cfg.len(), 8);
+        assert!(s.overlay_cfg.iter().all(|c| c.fullscreen && c.alpha == 255 && c.effect == 0 && c.auto_off_ms == 0));
+        let mut t = Settings::default();
+        t.overlay_cfg[3] = OverlayCfg { fullscreen: false, effect: 6, auto_off_ms: 5000, turn: 1, ..Default::default() };
+        let back = Settings::from_json(&serde_json::to_string(&t).unwrap());
+        assert_eq!(back.overlay_cfg[3], t.overlay_cfg[3]);
+    }
 
     #[test]
     fn multiview_layouts() {

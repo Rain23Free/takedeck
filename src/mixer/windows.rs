@@ -63,6 +63,23 @@ impl MixerApp {
     }
 
     /// The own title designer for one "Eigener Titel" source.
+    /// What an output window shows (`source` as on the page "Ausgabe-Fenster"); `area` = whole window, `r` = picture.
+    pub(super) fn draw_output_view(&self, p: &Painter, area: Rect, r: Rect, source: usize, input: u32, overlays: u16) {
+        match source {
+            3 => self.draw_multiview_n(p, area, 0),
+            4 => self.draw_multiview_n(p, area, 1),
+            1 => self.draw_preview_pic(p, r),
+            2 => self.draw_program(p, r, 0),
+            5 => {
+                p.rect_filled(r, 0.0, Color32::BLACK);
+                if let Some(i) = self.get(Some(input)) {
+                    sources::draw_input(p, r, i, 1.0, self.now, &self.inputs);
+                }
+            }
+            _ => self.draw_program(p, r, overlays),
+        }
+    }
+
     pub(super) fn ui_designer(&mut self, ctx: &egui::Context) {
         let Some(id) = self.designing else { return };
         let aspect = self.settings.aspect();
@@ -390,31 +407,92 @@ impl MixerApp {
         let mut ptz_msg: Option<String> = None;
         let mut list_step: Option<i64> = None;
         let mut open_designer = false;
+        let mut open_fx = false;
+        let mut virtual_copy = false;
+        let mut copy_from: Option<u32> = None;
+        let mut open_rules = false;
+        let mut enable_web = false;
         let guest_link = self.guest_link(0);
         let guest_on = self.settings.guest_enabled;
         let mut guest_enable = false;
         let now = self.now;
         let others: Vec<(u32, String)> = self.inputs.iter().filter(|i| i.id != id).map(|i| (i.id, i.name.clone())).collect();
+        let everyone: Vec<(u32, String)> = self.inputs.iter().map(|i| (i.id, i.name.clone())).collect();
         let count = self.inputs.len();
         let place = self.inputs.iter().position(|i| i.id == id).unwrap_or(0);
         let mut move_to: Option<usize> = None;
+        const TABS: [&str; 11] = ["Allgemein", "Ton", "Lage & Drehen", "Farbe anpassen", "Farbkorrektur", "Ausstanzen", "Ebenen", "Auslöser", "Signallicht", "Schwenkkamera", "Erweitert"];
+        let mut tab = self.edit_tab.min(TABS.len() - 1);
+        let mut pv = if self.edit_pv < 160.0 { 300.0 } else { self.edit_pv.min(520.0) };
+        // file facts (size, frame rate, scan) are read in the background
+        if self.edit_info.as_ref().map(|e| e.0) != Some(id) {
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            if let Some(SourceKind::Video { path, .. }) = self.get(Some(id)).map(|i| &i.kind) {
+                let (path, s2, ff) = (path.clone(), slot.clone(), self.ffmpeg());
+                std::thread::spawn(move || {
+                    let r = crate::convert::video_info(&ff, std::path::Path::new(&path));
+                    *s2.lock().unwrap() = Some(r.unwrap_or_else(|| "nicht lesbar".into()));
+                });
+            }
+            self.edit_info = Some((id, slot));
+        }
+        let probe: Option<String> = self.edit_info.as_ref().and_then(|e| e.1.lock().unwrap().clone());
+        let fps = self.fps();
+        let aspect = self.settings.aspect();
+        let tally_url = format!("http://{}:{}/tally?n={}", web::local_ip(), self.settings.web_port, place + 1);
+        let web_on = self.settings.web_enabled;
+        let on_prog = self.program == Some(id);
+        let on_prev = self.preview == Some(id);
+        let on_ov: Vec<usize> = (0..8).filter(|k| self.overlays[*k].id == Some(id)).collect();
+        let slot_names: Vec<String> = std::iter::once("wie eingestellt".to_string()).chain((0..4).map(|k| format!("Übergang {} · {}", k + 1, self.slots[k].kind.name()))).collect();
+        let scripts: Vec<String> = self.settings.scripts.iter().map(|s| s.name.clone()).collect();
+        let snapshot: Vec<Input> = self.inputs.clone();
+        let acts = &mut self.settings.activators;
         let Some(inp) = self.inputs.iter_mut().find(|i| i.id == id) else {
             self.editing = None;
             return;
+        };
+        let feed = inp.kind.is_feed();
+        let pick = |ui: &mut egui::Ui, salt: (&str, usize), v: &mut u32, list: &[(u32, String)], none: &str| {
+            let shown = list.iter().find(|o| o.0 == *v).map_or(none.to_string(), |o| o.1.clone());
+            egui::ComboBox::from_id_salt(salt).selected_text(shown).width(130.0).show_ui(ui, |ui| {
+                for (oid, oname) in list {
+                    ui.selectable_value(v, *oid, oname);
+                }
+            });
+        };
+        let small_combo = |ui: &mut egui::Ui, salt: (&str, usize), v: &mut usize, items: &[&str], w: f32| {
+            egui::ComboBox::from_id_salt(salt).selected_text(items.get(*v).copied().unwrap_or("?")).width(w).show_ui(ui, |ui| {
+                for (k, t) in items.iter().enumerate() {
+                    ui.selectable_value(v, k, *t);
+                }
+            });
         };
         egui::Window::new("Quelle bearbeiten")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_pos(pos2(560.0, 140.0))
+            .default_pos(pos2(380.0, 100.0))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(640.0).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}  ·  {}", inp.name, inp.kind.type_name())).strong());
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.set_max_width(470.0 + pv);
+                    for (k, t) in TABS.iter().enumerate() {
+                        ui.selectable_value(&mut tab, k, *t);
+                    }
+                });
+                ui.separator();
+                ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                ui.set_width(480.0);
+                egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                match tab {
+                0 => {
                 egui::Grid::new("edit").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
                     ui.label("Name");
                     ui.text_edit_singleline(&mut inp.name);
-                    ui.end_row();
-                    ui.label("Art");
-                    ui.label(inp.kind.type_name());
                     ui.end_row();
                     ui.label("Nummer");
                     ui.horizontal(|ui| {
@@ -425,6 +503,40 @@ impl MixerApp {
                         ui.label(RichText::new(format!("von {count}")).small());
                     });
                     ui.end_row();
+                    ui.label("Farbe in der Leiste");
+                    let cat = (inp.category as usize).min(sources::CATEGORY_COLOURS.len() - 1);
+                    egui::ComboBox::from_id_salt("cat").selected_text(sources::CATEGORY_COLOURS[cat].0).width(140.0).show_ui(ui, |ui| {
+                        for (k, (n, c)) in sources::CATEGORY_COLOURS.iter().enumerate() {
+                            let col = if k == 0 { Color32::from_gray(150) } else { sources::rgb(*c) };
+                            ui.selectable_value(&mut inp.category, k as u8, RichText::new(format!("■  {n}")).color(col));
+                        }
+                    });
+                    ui.end_row();
+                    if !matches!(inp.kind, SourceKind::AudioIn { .. }) {
+                        ui.label("Bildform");
+                        let mut a = inp.aspect as usize;
+                        small_combo(ui, ("asp", 0), &mut a, &sources::ASPECT_MODES, 240.0);
+                        if a != inp.aspect as usize {
+                            inp.aspect = a as u8;
+                        }
+                        ui.end_row();
+                    }
+                    ui.label("Klick auf die Quelle");
+                    let mut c = inp.click_action as usize;
+                    small_combo(ui, ("clk", 0), &mut c, &sources::CLICK_ACTIONS, 240.0);
+                    inp.click_action = c as u8;
+                    ui.end_row();
+                    ui.label("„Senden“ nutzt");
+                    let mut g = inp.go_slot as usize;
+                    let names: Vec<&str> = slot_names.iter().map(|s| s.as_str()).collect();
+                    small_combo(ui, ("go", 0), &mut g, &names, 240.0);
+                    inp.go_slot = g as u8;
+                    ui.end_row();
+                    if inp.kind.has_audio() {
+                        ui.label("Ton");
+                        ui.checkbox(&mut inp.audio_auto, "Ton automatisch mit dem Bild ein- und ausschalten");
+                        ui.end_row();
+                    }
                     let pos = inp.position(now);
                     let list_pos = inp.slide;
                     let style = &mut inp.title_style;
@@ -988,31 +1100,49 @@ impl MixerApp {
                         });
                         ui.end_row();
                     }
-                    if matches!(inp.kind, SourceKind::Device { .. } | SourceKind::Stream { .. }) {
-                        ui.label("Schwenkkamera");
+                    if matches!(inp.kind, SourceKind::Video { .. } | SourceKind::List { .. }) {
+                        ui.label("Beim Senden");
                         ui.vertical(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut inp.ptz).desired_width(200.0).hint_text("IP-Adresse (VISCA über IP)"));
-                            if !inp.ptz.trim().is_empty() {
-                                ptz_ui(ui, &inp.ptz, &mut ptz_msg);
-                            }
+                            ui.checkbox(&mut inp.auto_play, "mit dem Übergang abspielen");
+                            ui.checkbox(&mut inp.auto_pause, "nach dem Verlassen der Sendung anhalten");
+                            ui.checkbox(&mut inp.auto_restart, "nach dem Verlassen auf den Anfang setzen");
                         });
                         ui.end_row();
                     }
-                    if inp.kind.is_feed() {
-                        ui.label("Bild");
-                        ui.checkbox(&mut inp.frozen, "Einfrieren (aktuelles Bild stehen lassen)");
-                        ui.end_row();
-                    }
-                    if matches!(inp.kind, SourceKind::Video { .. } | SourceKind::List { .. } | SourceKind::Device { .. } | SourceKind::Stream { .. }) {
-                        ui.label("Video-Art");
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut inp.has_alpha, "enthält Durchsichtigkeit").on_hover_text("Für Videos mit Transparenz (z. B. WebM/MOV mit Alpha) – dahinter bleibt das Bild sichtbar");
-                            if ui.checkbox(&mut inp.interlaced, "Halbbilder (Zeilensprung)").on_hover_text("Kammartige Streifen bei Bewegung entfernen").changed() {
-                                restart = true;
+                    ui.label("Info");
+                    ui.vertical(|ui| {
+                        match (&inp.kind, &probe) {
+                            (SourceKind::Video { .. }, Some(p)) => {
+                                ui.label(RichText::new(format!("Datei: {p}")).small());
                             }
-                        });
-                        ui.end_row();
-                    }
+                            (SourceKind::Video { .. }, None) => {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(12.0));
+                                    ui.label(RichText::new("Datei wird gelesen …").small());
+                                });
+                            }
+                            _ => {}
+                        }
+                        if let Some(t) = &inp.texture {
+                            let [w, h] = t.size();
+                            ui.label(RichText::new(format!("Bild im Mischer: {w} × {h}")).small());
+                        }
+                        if feed {
+                            ui.label(RichText::new(format!("Bilder pro Sekunde: {fps:.0} · {}", if inp.interlaced { "Halbbilder werden entfernt" } else { "Vollbilder" })).small());
+                        }
+                        if let Some(d) = inp.duration {
+                            ui.label(RichText::new(format!("Länge: {}", mmss(d))).small());
+                        }
+                        if !feed && inp.texture.is_none() {
+                            ui.label(RichText::new("vom Mischer gezeichnet – scharf in jeder Ausgabegröße").small());
+                        }
+                    });
+                    ui.end_row();
+                });
+                }
+                1 => {
+                    if inp.kind.has_audio() {
+                        egui::Grid::new("edit_a").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
                     if inp.kind.has_audio() {
                         ui.label("Lautstärke");
                         ui.add(egui::Slider::new(&mut inp.volume, 0.0..=1.0).show_value(false));
@@ -1063,64 +1193,346 @@ impl MixerApp {
                         });
                         ui.end_row();
                     }
-                });
-                if !matches!(inp.kind, SourceKind::AudioIn { .. }) {
-                    ui.add_space(6.0);
-                    let feed = inp.kind.is_feed();
-                    egui::CollapsingHeader::new("Bildlage, Farbe & Green Screen").default_open(false).show(ui, |ui| {
+                        });
+                        ui.add_space(6.0);
+                        if ui.button("Mehr: Rauschfilter, Lautheit, Effekte …").clicked() {
+                            open_fx = true;
+                        }
+                    } else {
+                        ui.label(RichText::new("Diese Quelle hat keinen Ton.").color(Color32::from_gray(160)));
+                    }
+                }
+                2 => {
+                    let lk = &mut inp.look;
+                    egui::Grid::new("look_pos").num_columns(2).spacing(vec2(10.0, 7.0)).show(ui, |ui| {
+                        ui.label("Größe");
+                        ui.add(egui::Slider::new(&mut lk.zoom, 0.1..=4.0).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+                        ui.end_row();
+                        ui.label("Links/Rechts");
+                        ui.add(egui::Slider::new(&mut lk.x, -1.0..=1.0).show_value(false));
+                        ui.end_row();
+                        ui.label("Oben/Unten");
+                        ui.add(egui::Slider::new(&mut lk.y, -1.0..=1.0).show_value(false));
+                        ui.end_row();
+                        for (k, t) in ["Zuschnitt links", "Zuschnitt oben", "Zuschnitt rechts", "Zuschnitt unten"].iter().enumerate() {
+                            ui.label(*t);
+                            let mut pc = lk.crop[k] * 100.0;
+                            if ui.add(egui::Slider::new(&mut pc, 0.0..=45.0).suffix(" %").max_decimals(1)).changed() {
+                                lk.crop[k] = pc / 100.0;
+                            }
+                            ui.end_row();
+                        }
+                        ui.label("Drehen");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Slider::new(&mut lk.rotate, -180.0..=180.0).suffix("°").max_decimals(0));
+                            if ui.small_button("⟲ 90°").clicked() {
+                                lk.rotate = (lk.rotate - 90.0 + 540.0).rem_euclid(360.0) - 180.0;
+                            }
+                            if ui.small_button("⟳ 90°").clicked() {
+                                lk.rotate = (lk.rotate + 90.0 + 540.0).rem_euclid(360.0) - 180.0;
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Spiegeln");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut lk.flip_h, "links ↔ rechts");
+                            ui.checkbox(&mut lk.flip_v, "oben ↕ unten");
+                        });
+                        ui.end_row();
+                    });
+                    if ui.button("Lage zurücksetzen").clicked() {
+                        let d = sources::Look::default();
+                        (lk.zoom, lk.x, lk.y, lk.crop, lk.rotate, lk.flip_h, lk.flip_v) = (d.zoom, d.x, d.y, d.crop, d.rotate, d.flip_h, d.flip_v);
+                    }
+                }
+                3 => {
+                    if feed {
                         let lk = &mut inp.look;
-                        egui::Grid::new("look").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
-                            ui.label("Zoom");
-                            ui.add(egui::Slider::new(&mut lk.zoom, 0.1..=4.0).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+                        egui::Grid::new("look_col").num_columns(2).spacing(vec2(10.0, 7.0)).show(ui, |ui| {
+                            ui.label("Helligkeit");
+                            ui.add(egui::Slider::new(&mut lk.brightness, -0.5..=0.5).max_decimals(2));
                             ui.end_row();
-                            ui.label("Links/Rechts");
-                            ui.add(egui::Slider::new(&mut lk.x, -1.0..=1.0).show_value(false));
+                            ui.label("Kontrast");
+                            ui.add(egui::Slider::new(&mut lk.contrast, 0.3..=2.0).max_decimals(2));
                             ui.end_row();
-                            ui.label("Oben/Unten");
-                            ui.add(egui::Slider::new(&mut lk.y, -1.0..=1.0).show_value(false));
+                            ui.label("Sättigung");
+                            ui.add(egui::Slider::new(&mut lk.saturation, 0.0..=2.5).max_decimals(2));
                             ui.end_row();
-                            ui.label("Beschneiden");
-                            ui.horizontal(|ui| {
-                                for (k, lbl) in ["L", "O", "R", "U"].iter().enumerate() {
-                                    let mut pc = lk.crop[k] * 100.0;
-                                    if ui.add(egui::DragValue::new(&mut pc).range(0.0..=45.0).speed(0.3).prefix(format!("{lbl} ")).suffix("%")).changed() {
-                                        lk.crop[k] = pc / 100.0;
-                                    }
+                            ui.label("Gamma (Mitten)");
+                            ui.add(egui::Slider::new(&mut lk.gamma, 0.3..=3.0).max_decimals(2));
+                            ui.end_row();
+                            ui.label("Farbton drehen");
+                            ui.add(egui::Slider::new(&mut lk.hue, -180.0..=180.0).suffix("°").max_decimals(0));
+                            ui.end_row();
+                            ui.label("Nachschärfen");
+                            ui.add(egui::Slider::new(&mut lk.sharpen, 0.0..=2.0).max_decimals(2));
+                            ui.end_row();
+                        });
+                        if ui.button("Farbe zurücksetzen").clicked() {
+                            (lk.brightness, lk.contrast, lk.saturation, lk.gamma, lk.hue, lk.sharpen) = (0.0, 1.0, 1.0, 1.0, 0.0, 0.0);
+                        }
+                    } else {
+                        ui.label(RichText::new("Farbregler wirken auf Videos, Kameras, Bildschirm, Bildfolgen und Streams.").color(Color32::from_gray(160)));
+                    }
+                }
+                4 => {
+                    if feed {
+                        let lk = &mut inp.look;
+                        ui.label(RichText::new("Verschiebt die Farben in dunklen, mittleren und hellen Bildteilen getrennt.").small().color(Color32::from_gray(170)));
+                        egui::Grid::new("look_bal").num_columns(4).spacing(vec2(10.0, 7.0)).show(ui, |ui| {
+                            ui.label("");
+                            for (t, c) in [("Rot", Color32::from_rgb(230, 90, 90)), ("Grün", Color32::from_rgb(90, 200, 110)), ("Blau", Color32::from_rgb(100, 150, 240))] {
+                                ui.label(RichText::new(t).color(c));
+                            }
+                            ui.end_row();
+                            for (row, t) in ["Tiefen", "Mitten", "Lichter"].iter().enumerate() {
+                                ui.label(*t);
+                                for ch in 0..3 {
+                                    ui.add(egui::DragValue::new(&mut lk.balance[row][ch]).range(-1.0..=1.0).speed(0.005).max_decimals(2));
                                 }
-                            });
-                            ui.end_row();
-                            if feed {
-                                ui.label("Helligkeit");
-                                ui.add(egui::Slider::new(&mut lk.brightness, -0.5..=0.5).show_value(false));
-                                ui.end_row();
-                                ui.label("Kontrast");
-                                ui.add(egui::Slider::new(&mut lk.contrast, 0.3..=2.0).show_value(false));
-                                ui.end_row();
-                                ui.label("Sättigung");
-                                ui.add(egui::Slider::new(&mut lk.saturation, 0.0..=2.5).show_value(false));
-                                ui.end_row();
-                                ui.label("Green Screen");
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut lk.key, "Farbe ausstanzen");
-                                    ui.color_edit_button_srgb(&mut lk.key_color);
-                                    ui.add(egui::Slider::new(&mut lk.key_amount, 0.05..=0.6).show_value(false)).on_hover_text("Wie ähnlich eine Farbe sein muss, um durchsichtig zu werden");
-                                });
-                                ui.end_row();
-                                ui.label("Schwarz ausstanzen");
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut lk.luma, "dunkle Teile durchsichtig");
-                                    ui.add(egui::Slider::new(&mut lk.luma_amount, 0.02..=0.5).show_value(false)).on_hover_text("Bis zu welcher Helligkeit durchsichtig wird – für Grafiken auf schwarzem Grund");
-                                });
                                 ui.end_row();
                             }
                         });
-                        if ui.button("Zurücksetzen").clicked() {
-                            *lk = sources::Look::default();
+                        if ui.button("Farbkorrektur zurücksetzen").clicked() {
+                            lk.balance = [[0.0; 3]; 3];
+                        }
+                    } else {
+                        ui.label(RichText::new("Die Farbkorrektur wirkt auf Videos, Kameras, Bildschirm, Bildfolgen und Streams.").color(Color32::from_gray(160)));
+                    }
+                }
+                5 => {
+                    if feed {
+                        let lk = &mut inp.look;
+                        egui::Grid::new("look_key").num_columns(2).spacing(vec2(10.0, 7.0)).show(ui, |ui| {
+                            ui.label("Farbe ausstanzen");
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut lk.key, "an");
+                                ui.color_edit_button_srgb(&mut lk.key_color);
+                                if ui.small_button("Grün").clicked() {
+                                    lk.key_color = [0, 177, 64];
+                                }
+                                if ui.small_button("Blau").clicked() {
+                                    lk.key_color = [0, 71, 187];
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("Toleranz");
+                            ui.add(egui::Slider::new(&mut lk.key_amount, 0.05..=0.6).max_decimals(2)).on_hover_text("Wie ähnlich eine Farbe sein muss, um durchsichtig zu werden");
+                            ui.end_row();
+                            ui.label("Schwarz ausstanzen");
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut lk.luma, "dunkle Teile durchsichtig");
+                                ui.add(egui::Slider::new(&mut lk.luma_amount, 0.02..=0.5).show_value(false)).on_hover_text("Bis zu welcher Helligkeit durchsichtig wird – für Grafiken auf schwarzem Grund");
+                            });
+                            ui.end_row();
+                        });
+                    } else {
+                        ui.label(RichText::new("Ausstanzen wirkt auf Videos, Kameras, Bildschirm, Bildfolgen und Streams.").color(Color32::from_gray(160)));
+                    }
+                }
+                6 => {
+                    ui.label(RichText::new("Weitere Quellen, die über dieser Quelle liegen (z. B. Logo, Bild im Bild). Position und Größe in % des Bildes.").small().color(Color32::from_gray(170)));
+                    ui.add_space(4.0);
+                    let mut remove = None;
+                    let mut up = None;
+                    for (k, l) in inp.layers.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{}.", k + 1)).strong());
+                            pick(ui, ("ilayer", k), &mut l.input, &others, "(wählen)");
+                            for (lbl, v) in [("x", &mut l.x), ("y", &mut l.y), ("B", &mut l.w), ("H", &mut l.h)] {
+                                let mut pc = *v * 100.0;
+                                if ui.add(egui::DragValue::new(&mut pc).range(-100.0..=200.0).speed(0.5).prefix(format!("{lbl} ")).suffix("%").max_decimals(0)).changed() {
+                                    *v = pc / 100.0;
+                                }
+                            }
+                            if k > 0 && ui.small_button("↑").clicked() {
+                                up = Some(k);
+                            }
+                            if ui.small_button("✖").clicked() {
+                                remove = Some(k);
+                            }
+                        });
+                    }
+                    if let Some(k) = up {
+                        inp.layers.swap(k, k - 1);
+                    }
+                    if let Some(k) = remove {
+                        inp.layers.remove(k);
+                    }
+                    ui.horizontal(|ui| {
+                        if inp.layers.len() < 10 && ui.button("+ Ebene").clicked() {
+                            let first = others.first().map_or(0, |o| o.0);
+                            inp.layers.push(sources::Layer { input: first, x: 0.62, y: 0.06, w: 0.33, h: 0.33 });
+                        }
+                        if !inp.layers.is_empty() && ui.button("Alle entfernen").clicked() {
+                            inp.layers.clear();
                         }
                     });
                 }
+                7 => {
+                    ui.label(RichText::new("Was automatisch passieren soll, wenn mit dieser Quelle etwas geschieht.").small().color(Color32::from_gray(170)));
+                    ui.add_space(4.0);
+                    let events: [usize; 4] = [0, 1, 2, 5];
+                    let ev_names: Vec<&str> = events.iter().map(|e| settings::ACT_EVENTS[*e]).collect();
+                    let script_names: Vec<&str> = scripts.iter().map(|s| s.as_str()).collect();
+                    let mut remove = None;
+                    for (k, a) in acts.iter_mut().enumerate() {
+                        if a.input != id || !settings::event_has_input(a.event) {
+                            continue;
+                        }
+                        Frame::new().fill(Color32::from_gray(38)).corner_radius(6).inner_margin(Margin::same(6)).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Wenn");
+                                let mut e = events.iter().position(|x| *x == a.event).unwrap_or(0);
+                                small_combo(ui, ("tev", k), &mut e, &ev_names, 190.0);
+                                a.event = events[e];
+                                if ui.small_button("✖").on_hover_text("Löschen").clicked() {
+                                    remove = Some(k);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("dann");
+                                small_combo(ui, ("tact", k), &mut a.action, &settings::ACT_ACTIONS, 190.0);
+                                match a.action {
+                                    0 => {
+                                        small_combo(ui, ("tn", k), &mut a.n, &settings::OVERLAY_NAMES, 110.0);
+                                        pick(ui, ("ttg", k), &mut a.target, &everyone, "(wählen)");
+                                    }
+                                    1 => small_combo(ui, ("tn", k), &mut a.n, &settings::OVERLAY_NAMES, 110.0),
+                                    4 => small_combo(ui, ("tn", k), &mut a.n, &script_names, 150.0),
+                                    5..=9 => pick(ui, ("ttg", k), &mut a.target, &everyone, "(wählen)"),
+                                    _ => {}
+                                }
+                            });
+                        });
+                    }
+                    if let Some(k) = remove {
+                        acts.remove(k);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("+ Neuer Auslöser").clicked() {
+                            acts.push(settings::Activator { event: 0, input: id, action: 0, n: 0, target: id });
+                        }
+                        if ui.button("Alle Automatik-Regeln …").clicked() {
+                            open_rules = true;
+                        }
+                    });
+                }
+                8 => {
+                    let (t, c) = if on_prog {
+                        ("auf Sendung", Color32::from_rgb(220, 60, 50))
+                    } else if on_prev {
+                        ("in der Vorschau", Color32::from_rgb(60, 180, 90))
+                    } else if !on_ov.is_empty() {
+                        ("eingeblendet", Color32::from_rgb(220, 140, 40))
+                    } else {
+                        ("frei", Color32::from_gray(120))
+                    };
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 8.0, c);
+                        ui.label(RichText::new(format!("Signallicht jetzt: {t}")).strong());
+                    });
+                    ui.add_space(6.0);
+                    ui.label("Signallicht für diese Quelle auf einem Handy oder Tablet im selben Netz:");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&tally_url).monospace());
+                        if ui.small_button("Kopieren").clicked() {
+                            ui.ctx().copy_text(tally_url.clone());
+                        }
+                        if ui.small_button("Öffnen").clicked() {
+                            crate::mixer::tools::open_external(&tally_url);
+                        }
+                    });
+                    if !web_on {
+                        ui.colored_label(Color32::from_rgb(240, 180, 90), "Die Fernsteuerung ist aus – das Signallicht braucht sie.");
+                        if ui.button("Fernsteuerung einschalten").clicked() {
+                            enable_web = true;
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Rot = auf Sendung, Grün = Vorschau. Lichter am Rechner (USB/Netz) stellst du unter Einstellungen → Signallichter ein.").small().color(Color32::from_gray(160)));
+                }
+                9 => {
+                    if matches!(inp.kind, SourceKind::Device { .. } | SourceKind::Stream { .. }) {
+                        egui::Grid::new("edit_ptz").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
+                            ui.label("Schwenkkamera");
+                            ui.vertical(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut inp.ptz).desired_width(200.0).hint_text("IP-Adresse (VISCA über IP)"));
+                                if !inp.ptz.trim().is_empty() {
+                                    ptz_ui(ui, &inp.ptz, &mut ptz_msg);
+                                }
+                            });
+                            ui.end_row();
+                        });
+                    } else {
+                        ui.label(RichText::new("Schwenkkameras gibt es bei Kameras und Netzwerk-Streams.").color(Color32::from_gray(160)));
+                    }
+                }
+                _ => {
+                    egui::Grid::new("edit_adv").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
+                        if feed {
+                            ui.label("Bild");
+                            ui.checkbox(&mut inp.frozen, "Einfrieren (aktuelles Bild stehen lassen)");
+                            ui.end_row();
+                        }
+                        if matches!(inp.kind, SourceKind::Video { .. } | SourceKind::List { .. } | SourceKind::Device { .. } | SourceKind::Stream { .. }) {
+                            ui.label("Video-Art");
+                            ui.vertical(|ui| {
+                                ui.checkbox(&mut inp.has_alpha, "enthält Durchsichtigkeit").on_hover_text("Für Videos mit Transparenz (z. B. WebM/MOV mit Alpha) – dahinter bleibt das Bild sichtbar");
+                                if ui.checkbox(&mut inp.interlaced, "Halbbilder (Zeilensprung) entfernen").on_hover_text("Kammartige Streifen bei Bewegung entfernen").changed() {
+                                    restart = true;
+                                }
+                            });
+                            ui.end_row();
+                        }
+                        ui.label("Kennung");
+                        ui.label(RichText::new(format!("Nr. {} · intern {}", place + 1, inp.id)).small().monospace());
+                        ui.end_row();
+                    });
+                    if ui.button("Alle Bild-Einstellungen zurücksetzen").clicked() {
+                        inp.look = sources::Look::default();
+                        inp.aspect = 0;
+                        inp.layers.clear();
+                    }
+                }
+                }
+                });
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.set_width(pv);
+                    let (resp, painter) = ui.allocate_painter(vec2(pv, pv / aspect), Sense::hover());
+                    let r = resp.rect;
+                    sources::checker(&painter, r);
+                    if let Some(me) = snapshot.iter().find(|i| i.id == id) {
+                        sources::draw_input(&painter.with_clip_rect(r), r, me, 1.0, now, &snapshot);
+                    }
+                    painter.rect_stroke(r, 0.0, Stroke::new(1.0_f32, Color32::from_gray(80)), egui::StrokeKind::Outside);
+                    ui.add(egui::Slider::new(&mut pv, 160.0..=520.0).show_value(false).text("Größe"));
+                    ui.add_space(8.0);
+                    ui.add_enabled_ui(inp.kind.has_audio(), |ui| {
+                        if ui.button("🔊 Ton-Einstellungen …").clicked() {
+                            open_fx = true;
+                        }
+                    });
+                    if ui.button("Virtuelle Kopie erzeugen").on_hover_text("Neue Quelle, die dasselbe Bild zeigt – mit eigener Lage, eigenen Ebenen und eigenen Einblendungen").clicked() {
+                        virtual_copy = true;
+                    }
+                    ui.menu_button("Einstellungen übernehmen von …", |ui| {
+                        ui.label(RichText::new("Bild, Ton und Verhalten übernehmen:").small());
+                        for (oid, oname) in &others {
+                            if ui.button(oname).clicked() {
+                                copy_from = Some(*oid);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
                 });
             });
+        self.edit_tab = tab;
+        self.edit_pv = pv;
         if let Some(p) = reload {
             self.load_image(id, p);
         }
@@ -1158,6 +1570,39 @@ impl MixerApp {
                 let it = self.inputs.remove(from);
                 self.inputs.insert(to.min(self.inputs.len()), it);
             }
+        }
+        if open_fx {
+            self.fx_window = Some(FxTarget::Input(id));
+        }
+        if virtual_copy {
+            let name = self.name_of(Some(id));
+            let n = Input::new(0, &format!("{name} (virtuell)"), SourceKind::Combo { layers: vec![sources::Layer { input: id, x: 0.0, y: 0.0, w: 1.0, h: 1.0 }] });
+            self.add(n);
+            self.say(format!("Virtuelle Kopie von „{name}“ angelegt."));
+        }
+        if let Some(src) = copy_from {
+            if let Some(o) = self.get(Some(src)).cloned() {
+                if let Some(i) = self.inputs.iter_mut().find(|i| i.id == id) {
+                    i.look = o.look.clone();
+                    i.aspect = o.aspect;
+                    i.category = o.category;
+                    i.click_action = o.click_action;
+                    i.go_slot = o.go_slot;
+                    (i.auto_play, i.auto_pause, i.auto_restart) = (o.auto_play, o.auto_pause, o.auto_restart);
+                    i.layers = o.layers.iter().filter(|l| l.input != id).cloned().collect();
+                    i.volume = o.volume;
+                    i.audio_auto = o.audio_auto;
+                    i.set_fx_cfg(o.fx_cfg());
+                }
+                self.say(format!("Einstellungen von „{}“ übernommen.", o.name));
+            }
+        }
+        if open_rules {
+            self.open_settings(Page::Activators);
+        }
+        if enable_web {
+            self.settings.web_enabled = true;
+            let _ = self.settings.save();
         }
         if !open {
             self.editing = None;
@@ -1688,20 +2133,7 @@ impl MixerApp {
                 egui::CentralPanel::default().frame(Frame::new().fill(Color32::BLACK)).show(ctx, |ui| {
                     let r = fit(ui.max_rect(), this.settings.aspect());
                     pic = r;
-                    let p = ui.painter();
-                    match cfg.source {
-                        3 => this.draw_multiview_n(p, ui.max_rect(), 0),
-                        4 => this.draw_multiview_n(p, ui.max_rect(), 1),
-                        1 => this.draw_preview_pic(p, r),
-                        2 => this.draw_program(p, r, 0),
-                        5 => {
-                            p.rect_filled(r, 0.0, Color32::BLACK);
-                            if let Some(i) = this.get(Some(cfg.input)) {
-                                sources::draw_input(p, r, i, 1.0, this.now, &this.inputs);
-                            }
-                        }
-                        _ => this.draw_program(p, r, cfg.overlays),
-                    }
+                    this.draw_output_view(ui.painter(), ui.max_rect(), r, cfg.source, cfg.input, cfg.overlays);
                     if cfg.hide_mouse && ui.rect_contains_pointer(ui.max_rect()) {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
                     }

@@ -45,6 +45,7 @@ pub struct Table {
 }
 
 impl Table {
+    #[cfg(test)]
     pub fn cell(&self, row: usize, col: usize) -> String {
         self.rows.get(row).and_then(|r| r.get(col)).cloned().unwrap_or_default()
     }
@@ -324,5 +325,19 @@ mod tests {
         let t = load(&DataSource { path: p.to_string_lossy().to_string(), ..Default::default() }).unwrap();
         assert_eq!(t.cell(0, 1), "2");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A real Excel file (made by shots/make_xlsx.py): column names, text and numbers.
+    #[test]
+    fn excel_file() {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/shots/namen.xlsx");
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let t = load(&DataSource { path: p.into(), ..Default::default() }).unwrap();
+        assert_eq!(t.columns, vec!["Name", "Punkte"]);
+        assert_eq!(t.cell(0, 0), "Anna Müller");
+        assert_eq!(t.cell(0, 1), "12");
+        assert_eq!(t.cell(1, 1), "7.5");
     }
 }

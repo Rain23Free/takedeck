@@ -304,11 +304,21 @@ pub struct Look {
     pub luma: bool,
     #[serde(default)]
     pub luma_amount: f32,
+    /// Colour adjust: gamma (1 = normal), hue turn in degrees, sharpen (0 = off).
+    pub gamma: f32,
+    pub hue: f32,
+    pub sharpen: f32,
+    /// Colour correction: shadows / mid tones / highlights, each red-green-blue shift (-1..1).
+    pub balance: [[f32; 3]; 3],
+    /// Turn in degrees (clockwise) and mirror.
+    pub rotate: f32,
+    pub flip_h: bool,
+    pub flip_v: bool,
 }
 
 impl Default for Look {
     fn default() -> Self {
-        Look { zoom: 1.0, x: 0.0, y: 0.0, crop: [0.0; 4], brightness: 0.0, contrast: 1.0, saturation: 1.0, key: false, key_color: [0, 177, 64], key_amount: 0.3, luma: false, luma_amount: 0.1 }
+        Look { zoom: 1.0, x: 0.0, y: 0.0, crop: [0.0; 4], brightness: 0.0, contrast: 1.0, saturation: 1.0, key: false, key_color: [0, 177, 64], key_amount: 0.3, luma: false, luma_amount: 0.1, gamma: 1.0, hue: 0.0, sharpen: 0.0, balance: [[0.0; 3]; 3], rotate: 0.0, flip_h: false, flip_v: false }
     }
 }
 
@@ -316,8 +326,21 @@ impl Look {
     /// ffmpeg picture filters for colour correction and green screen ("" = none).
     pub fn filters(&self) -> String {
         let mut f = Vec::new();
-        if self.brightness != 0.0 || self.contrast != 1.0 || self.saturation != 1.0 {
-            f.push(format!("eq=brightness={:.3}:contrast={:.3}:saturation={:.3}", self.brightness, self.contrast, self.saturation));
+        if self.brightness != 0.0 || self.contrast != 1.0 || self.saturation != 1.0 || (self.gamma - 1.0).abs() > 0.001 {
+            f.push(format!("eq=brightness={:.3}:contrast={:.3}:saturation={:.3}:gamma={:.3}", self.brightness, self.contrast, self.saturation, self.gamma.clamp(0.1, 10.0)));
+        }
+        if self.hue.abs() > 0.05 {
+            f.push(format!("hue=h={:.1}", self.hue));
+        }
+        if self.balance.iter().flatten().any(|v| v.abs() > 0.001) {
+            let b = self.balance;
+            f.push(format!(
+                "colorbalance=rs={:.3}:gs={:.3}:bs={:.3}:rm={:.3}:gm={:.3}:bm={:.3}:rh={:.3}:gh={:.3}:bh={:.3}",
+                b[0][0], b[0][1], b[0][2], b[1][0], b[1][1], b[1][2], b[2][0], b[2][1], b[2][2]
+            ));
+        }
+        if self.sharpen > 0.01 {
+            f.push(format!("unsharp=5:5:{:.2}:5:5:0", self.sharpen.min(3.0)));
         }
         if self.key {
             let [r, g, b] = self.key_color;
@@ -449,6 +472,9 @@ pub struct Input {
     pub denoise: bool,
     #[serde(default)]
     pub plugins: Vec<(u8, f32)>,
+    /// Text from a data source (see Extras → Datenquellen).
+    #[serde(default)]
+    pub data: crate::datasrc::DataLink,
     /// Network address of a remote-controlled camera (PTZ), e.g. 192.168.1.50.
     #[serde(default)]
     pub ptz: String,
@@ -483,7 +509,55 @@ pub struct Input {
     pub pos_since: Option<f64>,
     #[serde(skip)]
     pub duration: Option<f64>,
+    /// Picture shape: index into ASPECT_MODES.
+    #[serde(default)]
+    pub aspect: u8,
+    /// Colour label in the source bar (0 = none, index into CATEGORY_COLOURS).
+    #[serde(default)]
+    pub category: u8,
+    /// Videos: start playing when sent, pause after leaving, back to the start after leaving.
+    #[serde(default)]
+    pub auto_play: bool,
+    #[serde(default)]
+    pub auto_pause: bool,
+    #[serde(default)]
+    pub auto_restart: bool,
+    /// What a click on the source does (index into CLICK_ACTIONS).
+    #[serde(default)]
+    pub click_action: u8,
+    /// Which transition "Senden" uses for this source (0 = as set, 1-4 = transition N).
+    #[serde(default)]
+    pub go_slot: u8,
+    /// Further sources drawn on top of this one (up to 10).
+    #[serde(default)]
+    pub layers: Vec<Layer>,
 }
+
+pub const ASPECT_MODES: [&str; 5] = ["wie die Quelle (einpassen)", "auf ganze Fläche strecken", "Fläche füllen (Ränder abschneiden)", "als 4:3 zeigen", "als 16:9 zeigen"];
+pub const CATEGORY_COLOURS: [(&str, [u8; 3]); 9] = [
+    ("keine", [0, 0, 0]),
+    ("Rot", [220, 60, 60]),
+    ("Orange", [235, 140, 40]),
+    ("Gelb", [230, 200, 50]),
+    ("Grün", [70, 180, 90]),
+    ("Türkis", [50, 180, 190]),
+    ("Blau", [60, 120, 230]),
+    ("Lila", [150, 90, 220]),
+    ("Rosa", [230, 110, 170]),
+];
+pub const CLICK_ACTIONS: [&str; 11] = [
+    "in die Vorschau",
+    "sofort senden (Schnitt)",
+    "senden mit Übergang",
+    "Einblendung 1 an/aus",
+    "Einblendung 2 an/aus",
+    "Einblendung 3 an/aus",
+    "Einblendung 4 an/aus",
+    "Einblendung 5 an/aus",
+    "Einblendung 6 an/aus",
+    "Einblendung 7 an/aus",
+    "Einblendung 8 an/aus",
+];
 
 impl Input {
     /// Seconds into the video file now.
@@ -592,6 +666,7 @@ impl Input {
             agc: false,
             denoise: false,
             plugins: Vec::new(),
+            data: Default::default(),
             frozen: false,
             slide: 0,
             slide_at: None,
@@ -601,6 +676,14 @@ impl Input {
             pos_start: 0.0,
             pos_since: None,
             duration: None,
+            aspect: 0,
+            category: 0,
+            auto_play: false,
+            auto_pause: false,
+            auto_restart: false,
+            click_action: 0,
+            go_slot: 0,
+            layers: Vec::new(),
         }
     }
 }
@@ -661,10 +744,118 @@ pub fn draw_input(p: &Painter, r: Rect, inp: &Input, alpha: f32, t: f64, all: &[
     draw_depth(p, r, inp, alpha, t, all, 0);
 }
 
+/// Index of the first shape the painter adds next.
+pub fn shapes_mark(p: &Painter) -> usize {
+    p.ctx().graphics_mut(|g| g.entry(p.layer_id()).next_idx().0)
+}
+
+/// Turns (degrees clockwise) and mirrors everything painted since `start` around `c`; `bound` limits the result.
+pub fn turn_shapes(p: &Painter, start: usize, c: egui::Pos2, degrees: f32, flip_h: bool, flip_v: bool, bound: Rect) {
+    let rad = degrees.to_radians();
+    if rad.abs() < 1e-4 && !flip_h && !flip_v {
+        return;
+    }
+    let (sn, cs) = rad.sin_cos();
+    let map = move |q: egui::Pos2| -> egui::Pos2 {
+        let mut d = q - c;
+        if flip_h {
+            d.x = -d.x;
+        }
+        if flip_v {
+            d.y = -d.y;
+        }
+        c + vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs)
+    };
+    let ctx = p.ctx();
+    let ppp = ctx.pixels_per_point();
+    let opts = ctx.tessellation_options(|o| *o);
+    let (tex, discs) = ctx.fonts(|f| (f.font_image_size(), f.texture_atlas().lock().prepared_discs()));
+    let mut tess = egui::epaint::Tessellator::new(ppp, opts, tex, discs);
+    ctx.graphics_mut(|g| {
+        let list = g.entry(p.layer_id());
+        let end = list.next_idx().0;
+        for i in start..end {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |cs: &mut egui::epaint::ClippedShape| {
+                let mut parts = Vec::new();
+                let mut todo = vec![std::mem::replace(&mut cs.shape, Shape::Noop)];
+                while let Some(s) = todo.pop() {
+                    match s {
+                        Shape::Vec(v) => todo.extend(v),
+                        Shape::Noop | Shape::Callback(_) => {}
+                        s => parts.push(s),
+                    }
+                }
+                let meshes: Vec<Shape> = parts
+                    .into_iter()
+                    .map(|s| {
+                        let mut m = Mesh::default();
+                        tess.tessellate_shape(s, &mut m);
+                        for v in &mut m.vertices {
+                            v.pos = map(v.pos);
+                        }
+                        Shape::mesh(m)
+                    })
+                    .collect();
+                cs.shape = Shape::Vec(meshes);
+                let r = cs.clip_rect;
+                let pts = [map(r.left_top()), map(r.right_top()), map(r.left_bottom()), map(r.right_bottom())];
+                cs.clip_rect = Rect::from_points(&pts).intersect(bound);
+            });
+        }
+    });
+}
+
+/// Where a picture of shape `ar` (width/height) goes in `r` for aspect mode `mode`, and which part of it is shown.
+pub fn fit_mode(r: Rect, ar: f32, mode: u8) -> (Rect, Rect) {
+    let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let (w, h) = (r.width(), r.height());
+    let ar = match mode {
+        3 => 4.0 / 3.0,
+        4 => 16.0 / 9.0,
+        _ => ar.max(0.01),
+    };
+    match mode {
+        1 => (r, full),
+        2 => {
+            // cover: cut away what sticks out
+            if w / h > ar {
+                let v = (h / (w / ar)).min(1.0);
+                (r, Rect::from_min_max(pos2(0.0, (1.0 - v) / 2.0), pos2(1.0, (1.0 + v) / 2.0)))
+            } else {
+                let u = ((w / h) / ar).min(1.0);
+                (r, Rect::from_min_max(pos2((1.0 - u) / 2.0, 0.0), pos2((1.0 + u) / 2.0, 1.0)))
+            }
+        }
+        _ => {
+            let fit = if w / h > ar { vec2(h * ar, h) } else { vec2(w, w / ar) };
+            (Rect::from_center_size(r.center(), fit), full)
+        }
+    }
+}
+
 fn draw_depth(p: &Painter, r: Rect, inp: &Input, alpha: f32, t: f64, all: &[Input], depth: u32) {
     if alpha <= 0.0 || depth > 3 || !r.is_positive() {
         return;
     }
+    let lk = &inp.look;
+    let placed = Rect::from_center_size(r.center() + vec2(lk.x * r.width(), lk.y * r.height()), r.size() * lk.zoom.clamp(0.05, 8.0));
+    let turned = lk.rotate.abs() > 0.01 || lk.flip_h || lk.flip_v;
+    let start = if turned { shapes_mark(p) } else { 0 };
+    draw_body(p, r, inp, alpha, t, all, depth);
+    if !inp.layers.is_empty() {
+        let pl = p.with_clip_rect(r.intersect(p.clip_rect()));
+        for l in inp.layers.iter().take(10) {
+            let Some(src) = all.iter().find(|i| i.id == l.input && i.id != inp.id) else { continue };
+            let lr = Rect::from_min_size(pos2(placed.left() + placed.width() * l.x, placed.top() + placed.height() * l.y), vec2(placed.width() * l.w, placed.height() * l.h));
+            draw_depth(&pl, lr, src, alpha, t, all, depth + 1);
+        }
+    }
+    if turned {
+        turn_shapes(p, start, placed.center(), lk.rotate, lk.flip_h, lk.flip_v, r.intersect(p.clip_rect()));
+    }
+}
+
+fn draw_body(p: &Painter, r: Rect, inp: &Input, alpha: f32, t: f64, all: &[Input], depth: u32) {
     let lk = &inp.look;
     let placed = Rect::from_center_size(r.center() + vec2(lk.x * r.width(), lk.y * r.height()), r.size() * lk.zoom.clamp(0.05, 8.0));
     let c = lk.crop.map(|v| v.clamp(0.0, 0.45));
@@ -1017,9 +1208,8 @@ fn draw_kind(p: &Painter, r: Rect, inp: &Input, alpha: f32, t: f64) {
         SourceKind::Image { .. } | SourceKind::Slides { .. } if inp.texture.is_some() => {
             let tex = inp.texture.as_ref().unwrap();
             let [tw, th] = tex.size();
-            let ar = tw as f32 / th.max(1) as f32;
-            let fit = if w / h > ar { vec2(h * ar, h) } else { vec2(w, w / ar) };
-            p.image(tex.id(), Rect::from_center_size(r.center(), fit), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
+            let (ir, uv) = fit_mode(r, tw as f32 / th.max(1) as f32, inp.aspect);
+            p.image(tex.id(), ir, uv, Color32::WHITE.gamma_multiply(alpha));
         }
         SourceKind::Slides { .. } => {}
         SourceKind::Image { path } => {
@@ -1137,6 +1327,64 @@ fn painter_clip(p: &Painter, r: Rect) -> Painter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_shape_turn_and_colour() {
+        // aspect modes
+        let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(160.0, 90.0));
+        let (ir, uv) = fit_mode(r, 1.0, 0);
+        assert_eq!((ir.width(), ir.height()), (90.0, 90.0));
+        assert_eq!(uv, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+        assert_eq!(fit_mode(r, 1.0, 1).0, r);
+        let (ir, uv) = fit_mode(r, 1.0, 2);
+        assert_eq!(ir, r);
+        assert!((uv.height() - 90.0 / 160.0).abs() < 1e-4 && uv.width() == 1.0);
+        assert_eq!(fit_mode(r, 1.0, 3).0.width(), 120.0);
+        // older saved looks get neutral new values
+        let old: Look = serde_json::from_str(r#"{"zoom":1.0,"brightness":0.1}"#).unwrap();
+        assert_eq!((old.gamma, old.hue, old.sharpen, old.rotate, old.flip_h), (1.0, 0.0, 0.0, 0.0, false));
+        // the colour filters are accepted by ffmpeg
+        let lk = Look { gamma: 1.4, hue: 30.0, sharpen: 0.8, balance: [[0.1, 0.0, -0.1], [0.0, 0.05, 0.0], [-0.05, 0.0, 0.1]], key: true, ..Look::default() };
+        let f = lk.filters();
+        for part in ["gamma=1.400", "hue=h=30.0", "colorbalance=rs=0.100", "unsharp=5:5:0.80"] {
+            assert!(f.contains(part), "{f}");
+        }
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=5", "-frames:v", "3", "-vf", &format!("scale=960:540:force_original_aspect_ratio=increase,crop=960:540,{f}"), "-f", "null", "-"])
+            .output()
+            .expect("ffmpeg");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        // turning: a wide bar turned by 90° stands upright, mirrored it swaps sides
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let layer = egui::LayerId::new(egui::Order::Background, egui::Id::new("turn_test"));
+            let p = Painter::new(ctx.clone(), layer, Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0)));
+            let start = shapes_mark(&p);
+            p.rect_filled(Rect::from_min_max(pos2(100.0, 180.0), pos2(300.0, 220.0)), 0.0, Color32::RED);
+            turn_shapes(&p, start, pos2(200.0, 200.0), 90.0, false, false, Rect::EVERYTHING);
+            let start2 = shapes_mark(&p);
+            p.rect_filled(Rect::from_min_max(pos2(10.0, 10.0), pos2(50.0, 30.0)), 0.0, Color32::BLUE);
+            turn_shapes(&p, start2, pos2(100.0, 20.0), 0.0, true, false, Rect::EVERYTHING);
+            let shapes: Vec<egui::epaint::ClippedShape> = ctx.graphics(|g| g.get(layer).map(|l| l.all_entries().cloned().collect()).unwrap_or_default());
+            let bounds = |s: &Shape| {
+                let mut b = Rect::NOTHING;
+                if let Shape::Vec(v) = s {
+                    for m in v {
+                        if let Shape::Mesh(m) = m {
+                            for vx in &m.vertices {
+                                b.extend_with(vx.pos);
+                            }
+                        }
+                    }
+                }
+                b
+            };
+            let a = bounds(&shapes[0].shape);
+            assert!((a.width() - 40.0).abs() < 2.0 && (a.height() - 200.0).abs() < 2.0, "{a:?}");
+            let b = bounds(&shapes[1].shape);
+            assert!((b.left() - 150.0).abs() < 2.0 && (b.right() - 190.0).abs() < 2.0, "{b:?}");
+        });
+    }
 
     #[test]
     fn video_position_and_countdown() {

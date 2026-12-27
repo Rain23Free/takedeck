@@ -10,6 +10,9 @@ mod multirec;
 mod playlistwin;
 mod tools;
 mod convwin;
+mod datawin;
+mod socialwin;
+mod overlaywin;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -191,6 +194,8 @@ struct Project {
     playlists: Vec<NamedList>,
     #[serde(default)]
     playlist_sel: usize,
+    #[serde(default)]
+    data_sources: Vec<crate::datasrc::DataSource>,
 }
 
 /// Whose sound settings the sound window shows.
@@ -203,6 +208,8 @@ pub(crate) enum FxTarget {
 
 enum Action {
     Preview(u32),
+    /// A click on the source in the source bar (does what the source is set to).
+    Click(u32),
     Send(u32),
     CutTo(u32),
     Close(u32),
@@ -300,6 +307,10 @@ pub struct MixerApp {
     pub(crate) mixer_open: [bool; 2],
     pub(crate) tools: tools::Tools,
     pub(crate) conv: convwin::ConvState,
+    pub(crate) data: datawin::DataState,
+    pub(crate) social: socialwin::SocialState,
+    pub(crate) ovwin: overlaywin::OvWin,
+    data_sources: Vec<crate::datasrc::DataSource>,
     recording: Option<f64>,
     stream: StreamState,
     single_rec: Option<f64>,
@@ -348,6 +359,12 @@ pub struct MixerApp {
     saving: Option<Receiver<Result<PathBuf, String>>>,
     toast: Option<(String, f64)>,
     program_rect: Rect,
+    /// What the big broadcast picture shows: 0 = broadcast, 1/2 = like output window A/B, 3/4 = multiview 1/2.
+    program_view: usize,
+    /// Source editor: open tab, preview width, file facts of the edited video.
+    edit_tab: usize,
+    edit_pv: f32,
+    edit_info: Option<(u32, std::sync::Arc<std::sync::Mutex<Option<String>>>)>,
     preview_rect: Rect,
     screenshot: Option<PathBuf>,
     frame: u32,
@@ -624,6 +641,10 @@ impl MixerApp {
             mixer_open: [true, true],
             tools: tools::Tools::default(),
             conv: convwin::ConvState::default(),
+            data: datawin::DataState::default(),
+            social: socialwin::SocialState::default(),
+            ovwin: overlaywin::OvWin::default(),
+            data_sources: Vec::new(),
             editing: None,
             confirm: None,
             allow_close: false,
@@ -647,6 +668,10 @@ impl MixerApp {
             saving: None,
             toast: None,
             program_rect: Rect::NOTHING,
+            program_view: 0,
+            edit_tab: 0,
+            edit_pv: 300.0,
+            edit_info: None,
             preview_rect: Rect::NOTHING,
             screenshot,
             frame: 0,
@@ -3033,6 +3058,12 @@ impl MixerApp {
         }
         let s = self.slots[slot.min(3)];
         let mut dur = (s.ms as f64 / 1000.0).max(0.05);
+        // sources set to start playing with the transition start right away
+        if let Some(n) = self.preview {
+            if self.get(Some(n)).is_some_and(|i| i.auto_play) {
+                self.video_play(n);
+            }
+        }
         if s.kind == TransKind::Stinger {
             // the video decides the length
             match self.stingers.get(s.stinger.min(7) as usize).and_then(|x| x.as_ref()).filter(|st| !st.frames.is_empty()) {
@@ -3136,10 +3167,21 @@ impl MixerApp {
     fn apply(&mut self, a: Action) {
         match a {
             Action::Preview(id) => self.preview = Some(id),
+            Action::Click(id) => {
+                let act = self.get(Some(id)).map_or(0, |i| i.click_action);
+                match act {
+                    1 => self.apply(Action::CutTo(id)),
+                    2 => self.apply(Action::Send(id)),
+                    n @ 3..=10 => self.toggle_overlay(n as usize - 3, id),
+                    _ => self.preview = Some(id),
+                }
+            }
             Action::Send(id) => {
                 if self.auto.is_none() {
                     self.preview = Some(id);
-                    self.start_transition(self.settings.sendnow_slot);
+                    let own = self.get(Some(id)).map_or(0, |i| i.go_slot);
+                    let slot = if own > 0 { own as usize - 1 } else { self.settings.sendnow_slot };
+                    self.start_transition(slot);
                 }
             }
             Action::CutTo(id) => {
@@ -3339,6 +3381,15 @@ impl MixerApp {
             "aufnahme" => self.toggle_record(),
             "stream" | "livestream" => self.toggle_stream(),
             "mehrfach" | "mehrfachaufnahme" => self.toggle_single(),
+            "daten" | "datenquelle" => {
+                let k = num(1)?.max(1) - 1;
+                match w.get(2).copied() {
+                    Some("zurück" | "zurueck" | "voriger") => self.data_step(k, -1, None),
+                    Some("zeile") => self.data_step(k, 0, Some(num(3)?.max(1) - 1)),
+                    Some("neu" | "laden") => self.data_reload(k),
+                    _ => self.data_step(k, 1, None),
+                }
+            }
             "ablaufliste" => match w.get(1).copied() {
                 Some("weiter" | "nächster" | "naechster") => self.playlist_step(false),
                 Some("zurück" | "zurueck" | "voriger") => self.playlist_step(true),
@@ -3497,9 +3548,19 @@ impl MixerApp {
             self.prev_program = self.program;
             if let Some(o) = old {
                 self.fire(1, o);
+                let (pause, restart) = self.get(Some(o)).map_or((false, false), |i| (i.auto_pause, i.auto_restart));
+                if pause && self.program != Some(o) {
+                    self.video_pause(o);
+                }
+                if restart && self.program != Some(o) {
+                    self.video_seek(o, 0.0);
+                }
             }
             if let Some(n) = new {
                 self.fire(0, n);
+                if self.get(Some(n)).is_some_and(|i| i.auto_play) {
+                    self.video_play(n);
+                }
             }
         }
         if self.preview != self.prev_preview {
@@ -3644,22 +3705,6 @@ impl MixerApp {
         }
     }
 
-    fn overlay_alpha(&self, o: &Overlay) -> f32 {
-        let dur = (self.settings.overlay_ms.max(50) as f64) / 1000.0;
-        (((self.now - o.since) / dur) as f32).clamp(0.0, 1.0)
-    }
-
-    /// Where an overlay is drawn while it comes in / goes out (x = 0..1 visible).
-    fn overlay_rect(&self, rect: Rect, x: f32) -> Rect {
-        let e = 1.0 - ease(x);
-        match self.settings.overlay_anim {
-            1 => rect.translate(vec2(-rect.width() * e, 0.0)),
-            2 => rect.translate(vec2(0.0, rect.height() * e * 0.4)),
-            3 => Rect::from_center_size(rect.center(), rect.size() * (0.6 + 0.4 * ease(x))),
-            _ => rect,
-        }
-    }
-
     fn on_air(&self) -> Vec<u32> {
         let mut v = Vec::new();
         if let Some(a) = &self.auto {
@@ -3798,22 +3843,7 @@ impl MixerApp {
             draw_input(&p, rect, i, 1.0, self.now, &self.inputs);
         }
         if overlays & 0xFF != 0 {
-            let dur = (self.settings.overlay_ms.max(50) as f64) / 1000.0;
-            for (k, o) in self.overlays.iter().enumerate() {
-                if overlays & (1 << k) == 0 {
-                    continue;
-                }
-                if let Some((id, since)) = o.leaving {
-                    let al = (1.0 - ((self.now - since) / dur) as f32).clamp(0.0, 1.0);
-                    if let Some(i) = self.get(Some(id)) {
-                        draw_input(&p, self.overlay_rect(rect, al), i, al, self.now, &self.inputs);
-                    }
-                }
-                if let Some(i) = self.get(o.id) {
-                    let al = self.overlay_alpha(o);
-                    draw_input(&p, self.overlay_rect(rect, al), i, al, self.now, &self.inputs);
-                }
-            }
+            self.draw_overlays(&p, rect, overlays);
         }
         if self.ftb > 0.0 {
             p.rect_filled(rect, 0.0, Color32::BLACK.gamma_multiply(self.ftb));
@@ -3952,6 +3982,7 @@ impl MixerApp {
             audio_outs: self.audio_outs.clone(),
             playlists: self.all_playlists(),
             playlist_sel: self.playlist_sel,
+            data_sources: self.data_sources.clone(),
         }
     }
 
@@ -3999,6 +4030,8 @@ impl MixerApp {
                 self.single_inputs = p.single_inputs;
                 self.audio_outs = p.audio_outs;
                 self.audio_outs.complete();
+                self.data_sources = p.data_sources;
+                self.data = datawin::DataState::default();
                 self.overlays = [Overlay::default(); 8];
                 self.auto = None;
                 self.play = None;
@@ -4053,14 +4086,6 @@ impl MixerApp {
         self.dt = self.dt * 0.95 + dt * 0.05;
 
         self.finish_auto(false);
-        let odur = (self.settings.overlay_ms.max(50) as f64) / 1000.0;
-        for o in &mut self.overlays {
-            if let Some((_, since)) = o.leaving {
-                if self.now - since > odur {
-                    o.leaving = None;
-                }
-            }
-        }
         let target = if self.ftb_on { 1.0 } else { 0.0 };
         let step = dt / 0.6;
         self.ftb = if self.ftb < target { (self.ftb + step).min(target) } else { (self.ftb - step).max(target) };
@@ -4068,6 +4093,7 @@ impl MixerApp {
         media::HW_DECODE.store(self.settings.hw_decoder, Ordering::Relaxed);
         self.sync_feeds(ctx);
         self.sync_stinger(ctx);
+        self.tick_overlays(ctx);
         self.sync_webpages();
         self.sync_midi();
         self.sync_delays(ctx);
@@ -4104,6 +4130,8 @@ impl MixerApp {
         self.step_script();
         self.step_playlist();
         self.count_stats();
+        self.tick_data();
+        self.tick_social();
         self.check_events();
         self.autosave();
 
@@ -4392,6 +4420,9 @@ impl eframe::App for MixerApp {
         self.ui_stream_fine(ctx);
         self.ui_tools(ctx);
         self.ui_convert(ctx);
+        self.ui_data_window(ctx);
+        self.ui_social(ctx);
+        self.ui_overlay_cfg(ctx);
         self.ui_settings(ctx);
         self.ui_confirm(ctx);
         self.ui_fullscreen_outputs(ctx);
@@ -4443,6 +4474,26 @@ impl eframe::App for MixerApp {
                     }
                     "mehrfach" => self.show_single = true,
                     "ablauf" => self.show_playlist = true,
+                    "kanal" => {
+                        self.open_overlay_cfg(1);
+                        self.settings.overlay_cfg[1] = settings::OverlayCfg { fullscreen: false, turn: 1, border: 8.0, shadow: true, ..Default::default() };
+                        if let Some(id) = self.preview {
+                            self.set_overlay(1, Some(id));
+                        }
+                    }
+                    "kommentare" => {
+                        self.social.show = true;
+                        self.demo_comments();
+                    }
+                    v if v.starts_with("quelle") => {
+                        self.editing = self.program;
+                        self.edit_tab = v.trim_start_matches("quelle").parse().unwrap_or(0);
+                        if let Some(i) = self.inputs.iter_mut().find(|i| Some(i.id) == self.program) {
+                            i.look.rotate = 12.0;
+                            i.look.flip_h = true;
+                            i.category = 6;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -4683,6 +4734,14 @@ fn filters_for(i: &Input, s: &Settings) -> String {
         2 => f.push("bwdif=0:-1:1".to_string()),
         // this source is marked as interlaced: always remove the combing
         _ if i.interlaced => f.push("yadif=0:-1:0".to_string()),
+        _ => {}
+    }
+    // picture shape (the player first fits the picture into the frame)
+    let (w, h) = (media::FEED_W, media::FEED_H);
+    match i.aspect {
+        1 | 4 => f.push(format!("scale={w}:{h}")),
+        2 => f.push(format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")),
+        3 => f.push(format!("scale={}:{h}", h * 4 / 3)),
         _ => {}
     }
     let look = i.look.filters();
