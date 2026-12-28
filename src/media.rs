@@ -17,6 +17,30 @@ use std::os::windows::process::CommandExt;
 use crate::audio::{self, AudioBuf};
 
 pub type FrameSlot = Arc<Mutex<Option<Arc<Vec<u8>>>>>;
+
+/// Slots that also exist in video form (NV12): the ordinary one and its twin.
+static TWINS: Mutex<Vec<(std::sync::Weak<Mutex<Option<Arc<Vec<u8>>>>>, FrameSlot)>> = Mutex::new(Vec::new());
+
+/// The same pictures in video form, for everything that wants 4:2:0 anyway. None: not possible here.
+pub fn video_twin(slot: &FrameSlot, w: u32, h: u32) -> Option<FrameSlot> {
+    if !eframe::egui_glow::takedeck::video_form(w, h) {
+        return None;
+    }
+    let mut all = TWINS.lock().unwrap();
+    all.retain(|t| t.0.strong_count() > 0);
+    if let Some(t) = all.iter().find(|t| std::ptr::eq(t.0.as_ptr(), Arc::as_ptr(slot))) {
+        return Some(t.1.clone());
+    }
+    let twin = FrameSlot::default();
+    all.push((Arc::downgrade(slot), twin.clone()));
+    Some(twin)
+}
+
+/// The twin of a slot while somebody uses it.
+pub fn used_twin(slot: &FrameSlot) -> Option<FrameSlot> {
+    let all = TWINS.lock().unwrap();
+    all.iter().find(|t| std::ptr::eq(t.0.as_ptr(), Arc::as_ptr(slot))).filter(|t| Arc::strong_count(&t.1) > 1).map(|t| t.1.clone())
+}
 type Log = Arc<Mutex<Vec<String>>>;
 
 /// Decode video files and streams with the graphics card (set from the settings).
@@ -43,17 +67,29 @@ pub type PicSlot = Arc<Mutex<Option<Arc<egui::ColorImage>>>>;
 pub fn to_image(rgba: &[u8], w: u32, h: u32) -> Arc<egui::ColorImage> {
     let size = [w as usize, h as usize];
     let solid = rgba.chunks_exact(4).fold(255u8, |a, p| a & p[3]) == 255;
-    Arc::new(if solid { egui::ColorImage::from_rgba_premultiplied(size, rgba) } else { egui::ColorImage::from_rgba_unmultiplied(size, rgba) })
+    let img = Arc::new(if solid { egui::ColorImage::from_rgba_premultiplied(size, rgba) } else { egui::ColorImage::from_rgba_unmultiplied(size, rgba) });
+    eframe::egui_glow::takedeck::stage(&img);
+    img
 }
 
 /// New picture for a texture (without creating it anew when the size is the same).
 pub fn show_on(t: &mut egui::TextureHandle, img: impl Into<Arc<egui::ColorImage>>) {
     let img: Arc<egui::ColorImage> = img.into();
-    if t.size() == img.size {
+    let whole = eframe::egui_glow::takedeck::wrapped(&img);
+    if let Some(size) = whole.filter(|s| *s != t.size()) {
+        t.set(egui::ColorImage::filled(size, egui::Color32::TRANSPARENT), TEX);
+    }
+    if whole.is_some() || t.size() == img.size {
         t.set_partial([0, 0], img, TEX);
     } else {
         t.set(img, TEX);
     }
+}
+
+/// The same for a source that may have no texture yet.
+pub fn show_in(ctx: &egui::Context, t: &mut Option<egui::TextureHandle>, name: impl FnOnce() -> String, img: impl Into<Arc<egui::ColorImage>>) {
+    let t = t.get_or_insert_with(|| ctx.load_texture(name(), egui::ColorImage::filled([1, 1], egui::Color32::TRANSPARENT), TEX));
+    show_on(t, img);
 }
 
 /// Smooth when shown small as well.
@@ -69,7 +105,7 @@ pub fn ffmpeg_cmd(path: &str) -> Command {
     #[allow(unused_mut)]
     let mut c = Command::new(exe);
     #[cfg(windows)]
-    c.creation_flags(0x0800_0000); // no console window
+    c.creation_flags(0x0800_0000 | 0x8000); // no console window, runs before ordinary programs
     c
 }
 
@@ -134,6 +170,10 @@ pub struct Facts {
     /// Colour matrix is written in the file.
     pub tagged: bool,
     pub lines: u32,
+    /// Parts of the picture may be see-through.
+    pub alpha: bool,
+    /// WebM with transparency: the decoder that reads it.
+    pub webm_alpha: Option<&'static str>,
 }
 
 pub fn facts(ffmpeg: &str, path: &str) -> Facts {
@@ -142,12 +182,13 @@ pub fn facts(ffmpeg: &str, path: &str) -> Facts {
 }
 
 fn parse_facts(text: &str) -> Facts {
-    let mut f = Facts::default();
+    let mut f = Facts { alpha: text.contains("alpha_mode"), ..Default::default() };
     for l in text.lines().filter(|l| l.trim_start().starts_with("Stream #")) {
         if l.contains(" Audio: ") {
             f.audio = true;
         }
         if l.contains(" Video: ") && !l.contains("attached pic") && f.fps == 0.0 {
+            f.alpha |= ["yuva", "rgba", "argb", "bgra", "abgr", "gbrap", "pal8", "ya8", "ya16"].iter().any(|t| l.contains(t));
             f.tagged = ["bt709", "bt470", "smpte", "bt2020", "gbr"].iter().any(|t| l.contains(t));
             for part in l.split(',') {
                 let p = part.trim();
@@ -163,6 +204,9 @@ fn parse_facts(text: &str) -> Facts {
             }
         }
     }
+    if text.contains("alpha_mode") {
+        f.webm_alpha = if text.contains("Video: vp9") { Some("libvpx-vp9") } else if text.contains("Video: vp8") { Some("libvpx") } else { None };
+    }
     f
 }
 
@@ -177,6 +221,14 @@ fn exact_rate(fps: f64) -> (String, f64) {
     (format!("{f:.3}"), f)
 }
 
+/// Picture size from the header of an AVI stream.
+fn avi_size(h: &[u8]) -> Option<(usize, usize)> {
+    let v = h.windows(8).position(|a| a.starts_with(b"strh"))?;
+    let f = v + h[v..].windows(4).position(|a| a == b"strf")?;
+    let n = |at: usize| h.get(at..at + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]).unsigned_abs() as usize);
+    Some((n(f + 12)?, n(f + 16)?))
+}
+
 struct FeedShared {
     /// Pictures waiting to be shown.
     q: Mutex<std::collections::VecDeque<Arc<egui::ColorImage>>>,
@@ -185,6 +237,8 @@ struct FeedShared {
     stop: AtomicBool,
     ended: AtomicBool,
     has_audio: AtomicBool,
+    /// The file contains transparency.
+    alpha: AtomicBool,
     audio: AudioBuf,
     log: Log,
 }
@@ -232,6 +286,7 @@ impl Feed {
             stop: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             has_audio: AtomicBool::new(false),
+            alpha: AtomicBool::new(false),
             audio: audio::new_buf(),
             log: Default::default(),
         });
@@ -255,14 +310,23 @@ impl Feed {
         Feed { sh, seq, paced, t0: None, hold: None, shown: 0, started: Instant::now() }
     }
 
-    fn run(ffmpeg: &str, job: Job, sh: &FeedShared, seq: &AtomicU64) -> Result<(), String> {
+    fn run(ffmpeg: &str, mut job: Job, sh: &FeedShared, seq: &AtomicU64) -> Result<(), String> {
         let (w, h) = (feed_w(), feed_h());
         let mut fps = job.fps;
         let mut audio = job.audio;
         let mut matrix = "";
+        // Files and cameras come in video form (less than half the data, converted by the graphics card).
+        // What can be see-through or carries fine coloured writing (screens) comes as ordinary pixels.
+        let mut video = eframe::egui_glow::takedeck::video_form(w, h) && job.graph.is_none() && !job.look.contains("@0") && (job.probe.is_some() || !job.paced) && !job.input.iter().any(|a| a == "gdigrab");
         if let Some(p) = &job.probe {
             let f = facts(ffmpeg, p);
             audio = f.audio;
+            video &= !f.alpha;
+            sh.alpha.store(f.alpha, Ordering::Relaxed);
+            // only these decoders know about transparency in WebM
+            if let (Some(c), Some(k)) = (f.webm_alpha, job.input.iter().position(|a| a == "-i")) {
+                job.input.splice(k..k, ["-c:v".to_string(), c.to_string()]);
+            }
             if fps <= 0.0 {
                 fps = f.fps;
             }
@@ -287,9 +351,14 @@ impl Feed {
                 if job.paced {
                     f.push(format!("fps={rate}"));
                 }
-                f.push(format!("scale={w}:{h}:force_original_aspect_ratio=decrease{matrix}"));
+                if video {
+                    f.push(format!("scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=4{matrix}:out_color_matrix=bt709:out_range=tv"));
+                    f.push("format=nv12".into());
+                } else {
+                    f.push(format!("scale={w}:{h}:force_original_aspect_ratio=decrease{matrix}"));
+                }
                 f.extend(rest.iter().map(|s| s.to_string()));
-                f.push(format!("format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0"));
+                f.push(if video { "crop=trunc(iw/4)*4:trunc(ih/2)*2:exact=1,format=nv12".into() } else { format!("format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0") });
                 a.extend(["-map".into(), "0:v:0?".into(), "-vf".into(), f.join(",")]);
             }
         }
@@ -305,7 +374,7 @@ impl Feed {
         let mut cmd = ffmpeg_cmd(ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error"])
             .args(&a)
-            .args(["-c:v", "rawvideo", "-pix_fmt", "rgba", "-c:a", "pcm_f32le", "-ac", "2", "-ar", &audio::RATE.to_string(), "-f", "avi", "pipe:1"])
+            .args(["-c:v", "rawvideo", "-pix_fmt", if video { "nv12" } else { "rgba" }, "-c:a", "pcm_f32le", "-ac", "2", "-ar", &audio::RATE.to_string(), "-f", "avi", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -324,6 +393,8 @@ impl Feed {
         let mut id = [0u8; 8];
         let mut last: Option<Arc<egui::ColorImage>> = None;
         let mut raw = Vec::new();
+        // in video form the pictures have their own size, told in the header
+        let mut own = (0usize, 0usize);
         let audio_cap = if job.paced { audio::RATE as usize * 2 * 10 } else { audio::RATE as usize * 2 / 2 };
         while !stopped() && out.read_exact(&mut id).is_ok() {
             let size = u32::from_le_bytes([id[4], id[5], id[6], id[7]]) as usize;
@@ -334,12 +405,28 @@ impl Feed {
                     if out.read_exact(&mut kind).is_err() {
                         break;
                     }
-                    if &kind != b"movi" && &kind != b"AVIX" && std::io::copy(&mut out.by_ref().take((size + pad).saturating_sub(4) as u64), &mut std::io::sink()).is_err() {
+                    if &kind == b"hdrl" && size > 4 {
+                        let mut h = vec![0u8; size + pad - 4];
+                        if out.read_exact(&mut h).is_err() {
+                            break;
+                        }
+                        own = avi_size(&h).unwrap_or(own);
+                    } else if &kind != b"movi" && &kind != b"AVIX" && std::io::copy(&mut out.by_ref().take((size + pad).saturating_sub(4) as u64), &mut std::io::sink()).is_err() {
                         break;
                     }
                 }
                 b"00dc" | b"00db" => {
-                    if size == (w * h * 4) as usize {
+                    if video && own.0 > 0 && size == own.0 * own.1 * 3 / 2 {
+                        let mut px = vec![egui::Color32::TRANSPARENT; size / 4];
+                        // SAFETY: Color32 is four plain bytes without padding
+                        let bytes = unsafe { std::slice::from_raw_parts_mut(px.as_mut_ptr() as *mut u8, size / 4 * 4) };
+                        if out.read_exact(bytes).is_err() {
+                            break;
+                        }
+                        let img = Arc::new(eframe::egui_glow::takedeck::wrap_video(px, own.0, own.1, [w as usize, h as usize]));
+                        eframe::egui_glow::takedeck::stage(&img);
+                        last = Some(img);
+                    } else if !video && size == (w * h * 4) as usize {
                         let mut px = vec![egui::Color32::TRANSPARENT; (w * h) as usize];
                         {
                             // SAFETY: Color32 is four plain bytes (RGBA) without padding
@@ -354,7 +441,9 @@ impl Feed {
                                 *p = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
                             }
                         }
-                        last = Some(Arc::new(egui::ColorImage::new([w as usize, h as usize], px)));
+                        let img = Arc::new(egui::ColorImage::new([w as usize, h as usize], px));
+                        eframe::egui_glow::takedeck::stage(&img);
+                        last = Some(img);
                     } else if std::io::copy(&mut out.by_ref().take((size + pad) as u64), &mut std::io::sink()).is_err() {
                         break;
                     }
@@ -399,6 +488,11 @@ impl Feed {
     }
 
     /// The picture for the moment `now` (None = nothing new). Paused files stand still on their picture.
+    /// Tells once that the file contains transparency.
+    pub fn found_alpha(&self) -> bool {
+        self.sh.alpha.swap(false, Ordering::Relaxed)
+    }
+
     pub fn pull(&mut self, now: f64, paused: bool) -> Option<Arc<egui::ColorImage>> {
         let mut q = self.sh.q.lock().unwrap();
         if !self.paced {
@@ -801,7 +895,7 @@ impl InOrder {
                     let mut q = q.lock().unwrap();
                     q.push_back(f);
                     // the receiver is far behind: keep to the newest ones
-                    if q.len() > 6 {
+                    if q.len() > (200_000_000 / size.max(1)).clamp(6, 40) {
                         q.drain(..4);
                     }
                 }
@@ -811,12 +905,24 @@ impl InOrder {
         o
     }
 
+    pub fn len(&self) -> usize {
+        self.q.lock().unwrap().len()
+    }
+
     /// Two pictures in stock (or the time is over).
     pub fn wait_ready(&self, max: Duration, stop: &AtomicBool) {
         let until = Instant::now() + max;
         while self.q.lock().unwrap().len() < 2 && Instant::now() < until && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Leaves only the newest `n` pictures in stock; returns how many went.
+    pub fn keep(&self, n: usize) -> usize {
+        let mut q = self.q.lock().unwrap();
+        let gone = q.len().saturating_sub(n);
+        q.drain(..gone);
+        gone
     }
 
     /// The next picture; waits for it at most until `latest`.
@@ -875,8 +981,16 @@ impl Encoder {
     /// `sound`: the mixed sound (48 kHz stereo blocks) that goes into the file/stream.
     pub fn start(ffmpeg: &str, w: u32, h: u32, fps: f32, slot: FrameSlot, sound: Option<Receiver<Vec<f32>>>, out: Vec<String>, target: String) -> Result<Encoder, String> {
         let mut cmd = ffmpeg_cmd(ffmpeg);
-        cmd.args(["-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:2"])
-            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{w}x{h}"), "-framerate", &format!("{fps:.3}"), "-i", "pipe:0"]);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:2"]);
+        // outputs with halved colour resolution get their pictures ready converted from the graphics card
+        let halved = out.windows(2).filter(|a| a[0] == "-pix_fmt").all(|a| a[1] == "yuv420p") && out.iter().any(|a| a == "yuv420p");
+        let twin = if halved { video_twin(&slot, w, h) } else { None };
+        let video = twin.is_some();
+        let slot = twin.unwrap_or(slot);
+        if video {
+            cmd.args(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
+        }
+        cmd.args(["-f", "rawvideo", "-pix_fmt", if video { "nv12" } else { "rgba" }, "-s", &format!("{w}x{h}"), "-framerate", &format!("{fps:.3}"), "-i", "pipe:0"]);
         // the sound comes over a local network connection (the only free channel besides stdin)
         let listener = match &sound {
             Some(_) => {
@@ -924,8 +1038,9 @@ impl Encoder {
                 };
                 let _ = sock.set_nonblocking(false);
                 let _ = sock.set_nodelay(true);
-                // the picture needs one step from drawing to here: the sound waits just as long
-                let wait = (audio::RATE as f32 / fps.max(1.0)) as usize * 8;
+                // the picture needs one step from drawing to here and one lies in stock:
+                // the sound waits just as long
+                let wait = (audio::RATE as f32 / fps.max(1.0) * 2.0) as usize * 8;
                 let mut bytes = vec![0u8; wait];
                 for b in early.drain(..) {
                     bytes.extend(b.iter().flat_map(|v| v.to_le_bytes()));
@@ -955,26 +1070,41 @@ impl Encoder {
             let (stop, done, ok, frames, repeats) = (stop.clone(), done.clone(), ok.clone(), frames.clone(), repeats.clone());
             std::thread::spawn(move || {
                 let mut last: Option<Arc<Vec<u8>>> = None;
-                let size = (w * h * 4) as usize;
+                let size = if video { (w * h * 3 / 2) as usize } else { (w * h * 4) as usize };
                 let mut black = vec![0u8; size];
-                for px in black.chunks_mut(4) {
-                    px[3] = 255;
+                if video {
+                    let (y, c) = black.split_at_mut((w * h) as usize);
+                    y.fill(16);
+                    c.fill(128);
+                } else {
+                    for px in black.chunks_mut(4) {
+                        px[3] = 255;
+                    }
                 }
                 let black = Arc::new(black);
                 let step = Duration::from_secs_f64(1.0 / fps.max(1.0) as f64);
                 let queue = InOrder::new(slot, size);
                 // a freshly started output needs a moment for its first pictures
                 queue.wait_ready(Duration::from_millis(1500), &stop);
+                queue.keep(2);
+                // pictures shown twice because the next one was late: the late ones are left out,
+                // so that the picture never falls behind the sound
+                let mut owed = 0usize;
                 go.store(true, Ordering::Relaxed);
                 let start = Instant::now();
                 let _ = began2.set(start);
                 let mut count = 0u32;
                 let mut next = start;
                 while !stop.load(Ordering::Relaxed) {
+                    while owed > 0 && queue.len() > 2 {
+                        queue.next(Instant::now());
+                        owed -= 1;
+                    }
                     let frame = queue.next(next + step.mul_f32(0.6)).or_else(|| last.clone()).unwrap_or_else(|| black.clone());
                     frames.fetch_add(1, Ordering::Relaxed);
                     if last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &frame)) {
                         repeats.fetch_add(1, Ordering::Relaxed);
+                        owed += 1;
                     }
                     if stdin.write_all(&frame).is_err() {
                         break;
@@ -1307,4 +1437,48 @@ pub fn web_worker(id: u32, url: String, secs: f32, transparent: bool, zoom: f32,
             }
         }
     });
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::*;
+
+    #[test]
+    fn what_ffmpeg_says_about_files() {
+        let f = parse_facts("  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 8000 kb/s, 50 fps, 50 tbr\n  Stream #0:1(und): Audio: aac (LC), 48000 Hz, stereo");
+        assert!(f.audio && f.tagged && !f.alpha && f.fps == 50.0 && f.lines == 1080 && f.webm_alpha.is_none());
+        let f = parse_facts("  Stream #0:0(eng): Video: vp9 (Profile 0), yuv420p(tv), 640x360, 25 fps\n    Metadata:\n      alpha_mode      : 1");
+        assert!(f.alpha && !f.audio && f.webm_alpha == Some("libvpx-vp9"));
+        assert!(parse_facts("  Stream #0:0: Video: prores (4444) (ap4h), yuva444p12le(bt709), 640x360, 25 fps").alpha);
+    }
+
+    #[test]
+    fn size_from_the_avi_header() {
+        let mut h = b"avih".to_vec();
+        h.extend([0u8; 60]);
+        h.extend(b"strh");
+        h.extend([0u8; 60]);
+        h.extend(b"strf");
+        h.extend(40u32.to_le_bytes());
+        h.extend(40u32.to_le_bytes());
+        h.extend(1920i32.to_le_bytes());
+        h.extend((-1080i32).to_le_bytes());
+        assert_eq!(avi_size(&h), Some((1920, 1080)));
+        assert_eq!(avi_size(b"nichts"), None);
+    }
+
+    #[test]
+    fn pictures_in_order() {
+        let slot: FrameSlot = Default::default();
+        let q = InOrder::new(slot.clone(), 4);
+        for k in 0..5u8 {
+            *slot.lock().unwrap() = Some(Arc::new(vec![k; 4]));
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert_eq!(q.keep(3), 2);
+        for k in 2..5u8 {
+            assert_eq!(q.next(Instant::now()).unwrap()[0], k);
+        }
+        assert!(q.next(Instant::now()).is_none());
+    }
 }

@@ -62,6 +62,7 @@ mod win {
         pub fn OpenFileMappingW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
         pub fn MapViewOfFile(h: *mut c_void, access: u32, hi: u32, lo: u32, n: usize) -> *mut c_void;
         pub fn UnmapViewOfFile(p: *const c_void) -> i32;
+        #[allow(clashing_extern_declarations)]
         pub fn CloseHandle(h: *mut c_void) -> i32;
     }
     #[link(name = "advapi32")]
@@ -143,12 +144,17 @@ fn run(w: u32, h: u32, fps: f32, slot: FrameSlot, stop: &AtomicBool, state: &Mut
         put(28, w);
         put(32, h);
         std::ptr::write_volatile(p.add(40) as *mut u64, (10_000_000.0 / fps as f64) as u64);
-        let queue = InOrder::new(slot, wu * hu * 4);
+        // ready converted from the graphics card where possible
+        let twin = crate::media::video_twin(&slot, w, h);
+        let ready = twin.is_some();
+        let queue = InOrder::new(twin.unwrap_or(slot), if ready { frame } else { wu * hu * 4 });
         let start = Instant::now();
         let step = Duration::from_secs_f32(1.0 / fps.clamp(1.0, 120.0));
         let mut n = 0u32;
         *state.lock().unwrap() = Ok(format!("sendet {w}×{h} als „OBS Virtual Camera“"));
-        let mut last = std::sync::Arc::new([0u8, 0, 0, 255].repeat(wu * hu));
+        let mut black = vec![0u8; frame];
+        to_nv12(&[0u8, 0, 0, 255].repeat(wu * hu), wu, hu, &mut black);
+        let mut last = std::sync::Arc::new(black);
         while !stop.load(Ordering::Relaxed) {
             if let Some(f) = queue.next(Instant::now() + step * 3) {
                 last = f;
@@ -157,7 +163,12 @@ fn run(w: u32, h: u32, fps: f32, slot: FrameSlot, stop: &AtomicBool, state: &Mut
             put(0, n);
             let o = off[(n % 3) as usize];
             std::ptr::write_volatile(p.add(o) as *mut u64, start.elapsed().as_nanos() as u64);
-            to_nv12(&last, wu, hu, std::slice::from_raw_parts_mut(p.add(o + 32), frame));
+            let to = std::slice::from_raw_parts_mut(p.add(o + 32), frame);
+            if last.len() == frame {
+                to.copy_from_slice(&last);
+            } else {
+                to_nv12(&last, wu, hu, to);
+            }
             std::sync::atomic::fence(Ordering::SeqCst);
             put(4, n);
             put(8, 2);

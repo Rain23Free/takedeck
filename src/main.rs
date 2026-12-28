@@ -21,10 +21,14 @@ mod browser;
 mod loudness;
 mod vcam;
 mod files;
+mod pool;
 mod warp;
 mod web;
 
 use std::path::PathBuf;
+
+#[global_allocator]
+static MEMORY: pool::Pool = pool::Pool::new();
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -65,10 +69,14 @@ fn main() -> eframe::Result<()> {
         }));
     }
 
+    stay_awake();
     eframe::run_native(
         "TakeDeck",
         options,
         Box::new(move |cc| {
+            if let Some(gl) = &cc.gl {
+                eframe::egui_glow::takedeck::init(gl);
+            }
             more_signs(&cc.egui_ctx);
             Ok(Box::new(mixer::MixerApp::new(cc, screenshot)))
         }),
@@ -86,3 +94,37 @@ fn more_signs(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 }
+
+/// Windows slows programs down that are minimised or covered. A broadcast must go on at full speed.
+#[cfg(windows)]
+fn stay_awake() {
+    #[repr(C)]
+    struct Throttling {
+        version: u32,
+        control: u32,
+        state: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetPriorityClass(process: isize, class: u32) -> i32;
+        fn SetProcessInformation(process: isize, what: i32, data: *const core::ffi::c_void, size: u32) -> i32;
+    }
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(ms: u32) -> u32;
+    }
+    // SAFETY: plain calls about the own process; the structure lives long enough
+    unsafe {
+        let p = GetCurrentProcess();
+        // ABOVE_NORMAL_PRIORITY_CLASS; the ffmpeg helpers get the same (see ffmpeg_cmd)
+        SetPriorityClass(p, 0x8000);
+        // ProcessPowerThrottling: neither slower cores nor coarser timers
+        let t = Throttling { version: 1, control: 1 | 4, state: 0 };
+        SetProcessInformation(p, 4, (&t as *const Throttling).cast(), std::mem::size_of::<Throttling>() as u32);
+        timeBeginPeriod(1);
+    }
+}
+
+#[cfg(not(windows))]
+fn stay_awake() {}

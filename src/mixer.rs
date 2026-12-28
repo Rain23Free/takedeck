@@ -508,7 +508,9 @@ pub struct MixerApp {
     /// Output pictures drawn away from the screen.
     off_jobs: HashMap<OffKey, media::FrameSlot>,
     /// The graphics-card side of the output pictures.
-    off_targets: HashMap<OffKey, (std::sync::Arc<std::sync::Mutex<eframe::egui_glow::takedeck::OffTarget>>, Sender<eframe::egui_glow::takedeck::Shot>)>,
+    off_targets: HashMap<OffKey, (std::sync::Arc<std::sync::Mutex<eframe::egui_glow::takedeck::OffTarget>>, Sender<(media::FrameSlot, eframe::egui_glow::takedeck::Shot)>)>,
+    /// Output pictures that are needed as ordinary pixels.
+    off_plain: Vec<OffKey>,
     /// When the next output pictures are due.
     next_off: f64,
     /// When the next drawing is due (steady pace instead of the screen's).
@@ -630,6 +632,7 @@ impl MixerApp {
             ndi_was_ready: false,
             off_jobs: HashMap::new(),
             off_targets: HashMap::new(),
+            off_plain: Vec::new(),
             next_off: 0.0,
             next_tick: None,
             clock_feeds: HashMap::new(),
@@ -1863,11 +1866,12 @@ impl MixerApp {
         let mut again = Vec::new();
         for inp in &mut self.inputs {
             let Some(f) = self.feeds.get_mut(&inp.id) else { continue };
+            if f.found_alpha() {
+                inp.has_alpha = true;
+            }
             if let Some(img) = f.pull(now, inp.paused).filter(|_| !inp.frozen) {
-                match &mut inp.texture {
-                    Some(t) => media::show_on(t, img),
-                    None => inp.texture = Some(ctx.load_texture(format!("feed{}", inp.id), img, media::TEX)),
-                }
+                let id = inp.id;
+                media::show_in(ctx, &mut inp.texture, || format!("feed{id}"), img);
             }
             if f.running() && !inp.paused && inp.pos_since.is_none() {
                 inp.pos_since = Some(now);
@@ -2046,19 +2050,21 @@ impl MixerApp {
 
     /// The pictures rendered for outputs: start/stop with the outputs that need them.
     fn sync_off_jobs(&mut self) {
-        let mut wanted: Vec<OffKey> = self.settings.outputs.iter().filter(|o| o.ndi || o.omt || o.srt).map(|o| self.out_key(o)).collect();
-        wanted.extend(self.stream_off.iter().copied());
-        wanted.extend(self.mc_off.iter().copied());
-        let recs = [self.rec_enc.is_some(), self.rec_enc2.is_some()];
-        wanted.extend((0..2).filter(|k| recs[*k]).filter_map(|k| self.rec_keys[k]));
+        let mut wanted: Vec<OffKey> = Vec::new();
         wanted.extend(self.snap_key);
         if self.guest_server.is_some() && self.guest_shared.any_connected() {
             wanted.push(self.pgm_key());
         }
-        wanted.extend(self.replays.keys());
         wanted.extend(self.delay_bufs.values().map(|b| b.1));
-        wanted.extend(self.net_off.iter().copied());
         wanted.extend(self.scope_key());
+        self.off_plain = wanted.clone();
+        wanted.extend(self.settings.outputs.iter().filter(|o| o.ndi || o.omt || o.srt).map(|o| self.out_key(o)));
+        wanted.extend(self.stream_off.iter().copied());
+        wanted.extend(self.mc_off.iter().copied());
+        let recs = [self.rec_enc.is_some(), self.rec_enc2.is_some()];
+        wanted.extend((0..2).filter(|k| recs[*k]).filter_map(|k| self.rec_keys[k]));
+        wanted.extend(self.replays.keys());
+        wanted.extend(self.net_off.iter().copied());
         wanted.extend(self.vcam_key());
         self.off_jobs.retain(|k, _| wanted.contains(k));
         self.off_targets.retain(|k, _| wanted.contains(k));
@@ -2218,14 +2224,18 @@ impl MixerApp {
         let jobs: Vec<(OffKey, media::FrameSlot)> = self.off_jobs.iter().map(|(k, v)| (*k, v.clone())).collect();
         for (key, slot) in jobs {
             let (what, w, h, alpha) = key;
+            // encoders take the video form; the ordinary one only if somebody looks at it
+            // (two holders are the list itself and this loop)
+            let twin = if alpha { None } else { media::used_twin(&slot) };
+            let want = [twin.is_none() || self.off_plain.contains(&key) || std::sync::Arc::strong_count(&slot) > 2, twin.is_some()];
             let (target, copier) = self
                 .off_targets
                 .entry(key)
                 .or_insert_with(|| {
                     // copying the pictures out of the graphics card's buffers is a job of its own
-                    let (tx, rx) = channel::<eframe::egui_glow::takedeck::Shot>();
+                    let (tx, rx) = channel::<(media::FrameSlot, eframe::egui_glow::takedeck::Shot)>();
                     std::thread::spawn(move || {
-                        while let Ok(shot) = rx.recv() {
+                        while let Ok((slot, shot)) = rx.recv() {
                             let mut px = shot.into_vec();
                             if alpha {
                                 finish_pixels(&mut px);
@@ -2259,8 +2269,11 @@ impl MixerApp {
             // finished pictures are fetched on every drawing, new ones started when due
             let cb = eframe::egui_glow::CallbackFn::new(move |_info, painter| {
                 let clear = [0.0, 0.0, 0.0, if alpha { 0.0 } else { 1.0 }];
-                painter.render_target(&mut target.lock().unwrap(), ppp, prims.as_deref(), clear, &mut |shot| {
-                    let _ = copier.send(shot);
+                painter.render_target(&mut target.lock().unwrap(), ppp, prims.as_deref(), clear, want, &mut |form, shot| {
+                    let to = if form == eframe::egui_glow::takedeck::NV12 { twin.as_ref() } else { Some(&slot) };
+                    if let Some(to) = to {
+                        let _ = copier.send((to.clone(), shot));
+                    }
                 });
             });
             ctx.layer_painter(egui::LayerId::background())

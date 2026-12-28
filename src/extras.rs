@@ -358,6 +358,7 @@ fn run_elevated_and_wait(file: &Path, params: &str) -> Result<u32, String> {
     extern "system" {
         fn WaitForSingleObject(h: isize, ms: u32) -> u32;
         fn GetExitCodeProcess(h: isize, code: *mut u32) -> i32;
+        #[allow(clashing_extern_declarations)]
         fn CloseHandle(h: isize) -> i32;
         fn GetLastError() -> u32;
     }

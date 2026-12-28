@@ -30,6 +30,8 @@ winit = "0.30"
 # window is minimised (size 0) must not crash the program
 [patch.crates-io]
 egui_glow = { path = "vendor/egui_glow" }
+# only change: a minimised window is not slowed down (the broadcast goes on)
+eframe = { path = "vendor/eframe" }
 
 [profile.release]
 opt-level = 3

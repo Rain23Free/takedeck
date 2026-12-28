@@ -367,6 +367,8 @@ impl Painter {
     ) {
         profiling::function_scope!();
 
+        // SAFETY: the GL context belongs to this thread
+        unsafe { crate::takedeck::tidy_ways(&self.gl) };
         for (id, image_delta) in &textures_delta.set {
             self.set_texture(*id, image_delta);
         }
@@ -535,7 +537,20 @@ impl Painter {
 
                 let data: &[u8] = bytemuck::cast_slice(image.pixels.as_ref());
 
-                self.upload_texture_srgb(delta.pos, image.size, delta.options, data);
+                if let Some(whole) = crate::takedeck::wrapped(image) {
+                    // SAFETY: the GL context belongs to this thread
+                    unsafe {
+                        self.unwrap_video(glow_texture, image, whole);
+                        if delta.options.mipmap_mode.is_some() {
+                            self.gl.generate_mipmap(glow::TEXTURE_2D);
+                        }
+                    }
+                    return;
+                }
+
+                // already in the driver's memory: only fetch it from there
+                let way = if self.is_webgl_1 { None } else { crate::takedeck::staged(image) };
+                self.upload_texture_srgb(delta.pos, image.size, delta.options, data, way);
             }
         };
     }
@@ -546,6 +561,7 @@ impl Painter {
         [w, h]: [usize; 2],
         options: egui::TextureOptions,
         data: &[u8],
+        way: Option<glow::Buffer>,
     ) {
         profiling::function_scope!();
         assert_eq!(
@@ -601,6 +617,13 @@ impl Painter {
 
             self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
 
+            if way.is_some() {
+                self.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, way);
+            }
+            let from = || match way {
+                Some(_) => glow::PixelUnpackData::BufferOffset(0),
+                None => glow::PixelUnpackData::Slice(Some(data)),
+            };
             let level = 0;
             if let Some([x, y]) = pos {
                 profiling::scope!("gl.tex_sub_image_2d");
@@ -613,7 +636,7 @@ impl Painter {
                     h as _,
                     src_format,
                     glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(data)),
+                    from(),
                 );
                 check_for_gl_error!(&self.gl, "tex_sub_image_2d");
             } else {
@@ -628,9 +651,13 @@ impl Painter {
                     border,
                     src_format,
                     glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(data)),
+                    from(),
                 );
                 check_for_gl_error!(&self.gl, "tex_image_2d");
+            }
+            if let Some(b) = way {
+                self.gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+                crate::takedeck::leaving(&self.gl, b);
             }
 
             if options.mipmap_mode.is_some() {
