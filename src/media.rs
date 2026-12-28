@@ -258,6 +258,8 @@ struct Job {
     /// Files keep to their own clock; live sources show the newest picture.
     paced: bool,
     fps: f64,
+    /// Second input that follows without a gap: the whole file again and again (looping after a jump).
+    then: bool,
 }
 
 /// A player: ffmpeg delivers picture and sound together, the mixer shows every picture exactly
@@ -324,8 +326,8 @@ impl Feed {
             video &= !f.alpha;
             sh.alpha.store(f.alpha, Ordering::Relaxed);
             // only these decoders know about transparency in WebM
-            if let (Some(c), Some(k)) = (f.webm_alpha, job.input.iter().position(|a| a == "-i")) {
-                job.input.splice(k..k, ["-c:v".to_string(), c.to_string()]);
+            if let Some(c) = f.webm_alpha {
+                job.input = job.input.into_iter().flat_map(|a| if a == "-i" { vec!["-c:v".to_string(), c.to_string(), a] } else { vec![a] }).collect();
             }
             if fps <= 0.0 {
                 fps = f.fps;
@@ -359,10 +361,17 @@ impl Feed {
                 }
                 f.extend(rest.iter().map(|s| s.to_string()));
                 f.push(if video { "crop=trunc(iw/4)*4:trunc(ih/2)*2:exact=1,format=nv12".into() } else { format!("format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0") });
-                a.extend(["-map".into(), "0:v:0?".into(), "-vf".into(), f.join(",")]);
+                if job.then {
+                    let (from, sound, to) = if audio { ("[0:v:0][0:a:0][1:v:0][1:a:0]", 1, "[whole][sound]") } else { ("[0:v:0][1:v:0]", 0, "[whole]") };
+                    a.extend(["-filter_complex".into(), format!("{from}concat=n=2:v=1:a={sound}{to};[whole]{}[v]", f.join(",")), "-map".into(), "[v]".into()]);
+                } else {
+                    a.extend(["-map".into(), "0:v:0?".into(), "-vf".into(), f.join(",")]);
+                }
             }
         }
-        if audio {
+        if audio && job.then {
+            a.extend(["-map".into(), "[sound]".into()]);
+        } else if audio {
             a.extend(["-map".into(), "0:a:0?".into()]);
             if !job.audio_filter.is_empty() {
                 a.extend(["-af".into(), job.audio_filter.clone()]);
@@ -561,14 +570,21 @@ impl Feed {
         if HW_DECODE.load(Ordering::Relaxed) {
             a.extend(["-hwaccel".into(), "auto".into()]);
         }
-        if looping {
-            a.extend(["-stream_loop".into(), "-1".into()]);
-        }
+        // ffmpeg would repeat only the part after the jump, so the whole file follows as a second input
+        let then = looping && from > 0.05;
+        let start = a.clone();
         if from > 0.05 {
             a.extend(["-ss".into(), format!("{from:.3}")]);
         }
+        if then {
+            a.extend(["-i".into(), path.into()]);
+            a.extend(start);
+        }
+        if looping {
+            a.extend(["-stream_loop".into(), "-1".into()]);
+        }
         a.extend(["-i".into(), path.into()]);
-        Job { input: a, probe: Some(path.into()), look: look.into(), graph: None, audio: true, audio_filter: String::new(), paced: true, fps: 0.0 }
+        Job { input: a, probe: Some(path.into()), look: look.into(), graph: None, audio: true, audio_filter: String::new(), paced: true, fps: 0.0, then }
     }
 
     /// Plays a video file from `from` seconds on.
@@ -587,7 +603,8 @@ impl Feed {
         let mut j = Feed::file(ffmpeg, path, looping, from, "");
         j.probe = None;
         j.fps = 25.0;
-        j.graph = Some("[0:a:0]showwaves=s={size}:mode=cline:rate=25:colors=0x7aa7e6|0xb48ce0,format=rgba[v]".into());
+        let head = if j.then { "[0:a:0][1:a:0]concat=n=2:v=0:a=1,asplit[sound][wave];[wave]" } else { "[0:a:0]" };
+        j.graph = Some(format!("{head}showwaves=s=SIZE:mode=cline:rate=25:colors=0x7aa7e6|0xb48ce0,format=rgba[v]").replace("SIZE", "{size}"));
         Ok(Feed::play(ffmpeg, j))
     }
 
@@ -598,11 +615,11 @@ impl Feed {
         // slower than half speed has no useful sound
         let audio = speed >= 0.5;
         let graph = format!("[0:v:0]setpts=(PTS-STARTPTS)/{speed:.4},fps={rate},scale={{w}}:{{h}}:force_original_aspect_ratio=decrease,format=rgba,pad={{w}}:{{h}}:(ow-iw)/2:(oh-ih)/2[v]");
-        Feed::play(ffmpeg, Job { input: a, probe: None, look: String::new(), graph: Some(graph), audio, audio_filter: format!("atempo={speed:.4}"), paced: true, fps })
+        Feed::play(ffmpeg, Job { input: a, probe: None, look: String::new(), graph: Some(graph), audio, audio_filter: format!("atempo={speed:.4}"), paced: true, fps, then: false })
     }
 
     fn live(ffmpeg: &str, input: Vec<String>, audio: bool, look: &str) -> Feed {
-        Feed::play(ffmpeg, Job { input, probe: None, look: look.into(), graph: None, audio, audio_filter: String::new(), paced: false, fps: 25.0 })
+        Feed::play(ffmpeg, Job { input, probe: None, look: look.into(), graph: None, audio, audio_filter: String::new(), paced: false, fps: 25.0, then: false })
     }
 
     /// Network stream (RTMP, SRT, HLS, RTSP, http …) with its sound.
@@ -627,7 +644,7 @@ impl Feed {
             a.extend(["-loop".into(), "1".into()]);
         }
         a.extend(["-start_number".into(), start.to_string(), "-i".into(), pattern]);
-        Ok(Feed::play(ffmpeg, Job { input: a, probe: None, look: look.into(), graph: None, audio: false, audio_filter: String::new(), paced: true, fps }))
+        Ok(Feed::play(ffmpeg, Job { input: a, probe: None, look: look.into(), graph: None, audio: false, audio_filter: String::new(), paced: true, fps, then: false }))
     }
 
     /// The whole desktop or one window (by its title).
@@ -1063,7 +1080,15 @@ impl Encoder {
                         Err(_) => break,
                     }
                 }
-                let _ = sock.shutdown(std::net::Shutdown::Both);
+                // sound that still waits belongs to pictures already written
+                for block in rx.try_iter() {
+                    bytes.clear();
+                    bytes.extend(block.iter().flat_map(|v| v.to_le_bytes()));
+                    if sock.write_all(&bytes).is_err() {
+                        break;
+                    }
+                }
+                let _ = sock.shutdown(std::net::Shutdown::Write);
             });
         }
         {
