@@ -1039,6 +1039,9 @@ pub struct Settings {
     pub midi_tbar: u32,
     /// Controller that moves the master volume (0 = none).
     pub midi_master: u32,
+    /// Lamps of the desk: switched at all; values for off, on and on air (many desks: colours).
+    pub midi_lamps: bool,
+    pub midi_lamp: [u8; 3],
     // Activators
     pub activators: Vec<Activator>,
     // Skripte
@@ -1161,6 +1164,8 @@ impl Default for Settings {
             midi_map: vec![],
             midi_tbar: 0,
             midi_master: 0,
+            midi_lamps: true,
+            midi_lamp: [0, 127, 127],
             activators: vec![],
             scripts: vec![Script {
                 name: "Sendestart".into(),
@@ -2303,6 +2308,20 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
                 if info.midi_ports.is_empty() {
                     rlabel(ui, "");
                     ui.label(RichText::new("Windows meldet gerade kein MIDI-Gerät.").color(Color32::from_gray(150)));
+                    ui.end_row();
+                }
+                rlabel(ui, "Lämpchen:");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut s.midi_lamps, "Tasten am Pult leuchten lassen").on_hover_text("Eine Taste leuchtet, solange ihre Funktion an ist: Quelle in der Vorschau oder auf Sendung, Einblendung, Aufnahme, Stream, Schwarzblende …");
+                });
+                ui.end_row();
+                if s.midi_lamps {
+                    rlabel(ui, "Werte:");
+                    ui.horizontal(|ui| {
+                        for (k, t) in ["aus ", "an ", "auf Sendung "].iter().enumerate() {
+                            ui.add(egui::DragValue::new(&mut s.midi_lamp[k]).range(0..=127).prefix(*t)).on_hover_text("0 bis 127. Bei Pulten mit farbigen Tasten steht jeder Wert für eine Farbe – welche, sagt die Anleitung des Pults.");
+                        }
+                    });
                     ui.end_row();
                 }
                 for (label, slot, value) in [("Überblend-Hebel:", usize::MAX, s.midi_tbar), ("Summen-Lautstärke:", usize::MAX - 1, s.midi_master)] {

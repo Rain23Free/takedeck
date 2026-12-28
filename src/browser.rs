@@ -9,6 +9,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::audio::AudioBuf;
 use eframe::egui;
 use serde_json::{json, Value};
 
@@ -163,12 +164,13 @@ impl Drop for Browser {
 }
 
 /// Shows the page live until `stop` is set; starts the browser again if it breaks down.
-pub fn live(id: u32, url: String, zoom: f32, transparent: bool, stop: Arc<AtomicBool>, tx: Out) {
+pub fn live(id: u32, url: String, zoom: f32, transparent: bool, stop: Arc<AtomicBool>, tx: Out, sound: AudioBuf) {
     std::thread::spawn(move || {
         let mut quick = 0;
+        let mut mute = false;
         while !stop.load(Ordering::Relaxed) {
             let since = Instant::now();
-            if let Err(e) = run(id, &url, zoom, transparent, &stop, &tx) {
+            if let Err(e) = run(id, &url, zoom, transparent, &stop, &tx, &sound, &mut mute) {
                 if tx.send((id, Err(e))).is_err() {
                     return;
                 }
@@ -183,7 +185,8 @@ pub fn live(id: u32, url: String, zoom: f32, transparent: bool, stop: Arc<Atomic
     });
 }
 
-fn run(id: u32, url: &str, zoom: f32, transparent: bool, stop: &AtomicBool, tx: &Out) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn run(id: u32, url: &str, zoom: f32, transparent: bool, stop: &AtomicBool, tx: &Out, sound: &AudioBuf, mute: &mut bool) -> Result<(), String> {
     let exe = crate::media::find_browser().ok_or("Kein Edge oder Chrome gefunden – wird für Webseiten gebraucht")?;
     static NR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let dir = std::env::temp_dir().join("takedeck_browser").join(format!("live_{}_{}", std::process::id(), NR.fetch_add(1, Ordering::Relaxed)));
@@ -195,14 +198,18 @@ fn run(id: u32, url: &str, zoom: f32, transparent: bool, stop: &AtomicBool, tx: 
         cmd.creation_flags(0x0800_0000);
     }
     let (w, h) = (1920, 1080);
-    cmd.args(["--headless=new", "--remote-debugging-port=0", "--hide-scrollbars", "--mute-audio", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--autoplay-policy=no-user-gesture-required"])
+    cmd.args(["--headless=new", "--remote-debugging-port=0", "--hide-scrollbars", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--autoplay-policy=no-user-gesture-required"])
         .arg(format!("--window-size={w},{h}"))
+        // the sound page may listen to the web page without asking
+        .arg(format!("--auto-select-tab-capture-source-by-title={TITLE}"))
+        .args(mute.then_some("--mute-audio"))
         .arg(format!("--user-data-dir={}", dir.display()))
         .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut b = Browser { child: cmd.spawn().map_err(|e| format!("Browser ließ sich nicht starten: {e}"))?, dir: dir.clone() };
+    crate::tie::tie(&b.child);
     // the browser writes its port number into this file
     let until = Instant::now() + Duration::from_secs(20);
     let port: u16 = loop {
@@ -222,6 +229,16 @@ fn run(id: u32, url: &str, zoom: f32, transparent: bool, stop: &AtomicBool, tx: 
     let page = list.as_array().and_then(|l| l.iter().find(|p| p["type"] == "page")).and_then(|p| p["webSocketDebuggerUrl"].as_str()).ok_or("Browser ohne Seite")?.to_string();
     let path = page.splitn(4, '/').nth(3).map(|p| format!("/{p}")).ok_or("Adresse der Seite fehlt")?;
     let mut ws = Ws::open(port, &path)?;
+    // before the page is opened its sound is redirected to the mixer; if that does not work the
+    // browser starts once more without any sound, so that nothing ever comes out of the speakers
+    let lost = Arc::new(AtomicBool::new(false));
+    if !*mute {
+        if let Err(e) = listen(port, &mut ws, sound.clone(), lost.clone()) {
+            let _ = tx.send((id, Err(format!("Diese Webseite läuft ohne Ton – der Browser gibt ihn nicht her ({e}). Edge oder Chrome aktualisieren."))));
+            *mute = true;
+            return Ok(());
+        }
+    }
     let zoom = zoom.clamp(0.25, 5.0);
     ws.send("Page.enable", json!({}))?;
     ws.send("Emulation.setDeviceMetricsOverride", json!({ "width": (w as f32 / zoom).round() as u32, "height": (h as f32 / zoom).round() as u32, "deviceScaleFactor": zoom, "mobile": false }))?;
@@ -232,6 +249,9 @@ fn run(id: u32, url: &str, zoom: f32, transparent: bool, stop: &AtomicBool, tx: 
     let cast = if transparent { json!({ "format": "png", "maxWidth": w, "maxHeight": h }) } else { json!({ "format": "jpeg", "quality": 92, "maxWidth": w, "maxHeight": h }) };
     ws.send("Page.startScreencast", cast)?;
     while !stop.load(Ordering::Relaxed) {
+        if lost.load(Ordering::Relaxed) {
+            return Err("Der Ton der Webseite ist abgerissen – sie wird neu geladen.".into());
+        }
         let Some(m) = ws.next()? else { continue };
         if m["id"] == nav {
             if let Some(e) = m["result"]["errorText"].as_str().filter(|e| *e != "net::ERR_ABORTED") {
@@ -255,6 +275,85 @@ fn run(id: u32, url: &str, zoom: f32, transparent: bool, stop: &AtomicBool, tx: 
             return Err("Die Webseite ist abgestürzt – sie wird neu geladen.".into());
         }
     }
+    Ok(())
+}
+
+/// Name of the empty page while its sound is being connected.
+const TITLE: &str = "takedeck-ton";
+
+/// Runs in the sound page: takes the sound of the web page (which then stays silent on the
+/// speakers) and hands it over in blocks of 10 ms.
+const LISTEN: &str = r#"(async()=>{
+const s=await navigator.mediaDevices.getDisplayMedia({video:{width:16,height:16,frameRate:1},audio:{suppressLocalAudioPlayback:true,echoCancellation:false,noiseSuppression:false,autoGainControl:false,channelCount:2}});
+const a=s.getAudioTracks()[0];
+if(!a)throw new Error('kein Ton');
+if(!a.getSettings().suppressLocalAudioPlayback)throw new Error('Lautsprecher nicht abschaltbar');
+const x=new AudioContext({sampleRate:48000});
+const u=URL.createObjectURL(new Blob([`registerProcessor('p',class extends AudioWorkletProcessor{
+constructor(){super();this.b=new Float32Array(960);this.n=0}
+process(i){const l=i[0][0],r=i[0][1]||l;for(let k=0;k<128;k++){this.b[this.n++]=l?l[k]:0;this.b[this.n++]=r?r[k]:0;
+if(this.n==960){this.port.postMessage(this.b);this.n=0}}return true}})`],{type:'text/javascript'}));
+await x.audioWorklet.addModule(u);
+const n=new AudioWorkletNode(x,'p',{outputChannelCount:[2]});
+x.createMediaStreamSource(new MediaStream([a])).connect(n);
+window.keep=[s,x,n];
+a.onended=()=>pcm('');
+n.port.onmessage=e=>{const b=new Uint8Array(e.data.buffer);pcm(btoa(String.fromCharCode.apply(null,b)))};
+await x.resume();return 'ok'})()"#;
+
+/// Waits for the answer to message `id`.
+fn answer(ws: &mut Ws, id: u64) -> Result<Value, String> {
+    let until = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < until {
+        if let Some(m) = ws.next()? {
+            if m["id"] == id {
+                return match m["result"]["exceptionDetails"]["exception"]["description"].as_str() {
+                    Some(e) => Err(e.lines().next().unwrap_or("Fehler").to_string()),
+                    None => Ok(m["result"].clone()),
+                };
+            }
+        }
+    }
+    Err("Browser antwortet nicht".into())
+}
+
+/// Connects the sound of the (still empty) page `ws` with `sound`; `lost` tells when it ends.
+fn listen(port: u16, ws: &mut Ws, sound: AudioBuf, lost: Arc<AtomicBool>) -> Result<(), String> {
+    let n = ws.send("Runtime.evaluate", json!({ "expression": format!("document.title='{TITLE}'") }))?;
+    answer(ws, n)?;
+    // pages of the browser's own control address may use sound devices
+    let n = ws.send("Target.createTarget", json!({ "url": format!("http://127.0.0.1:{port}/json/version"), "background": true }))?;
+    let id = answer(ws, n)?["targetId"].as_str().ok_or("keine Ton-Seite")?.to_string();
+    let mut c = Ws::open(port, &format!("/devtools/page/{id}"))?;
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let n = c.send("Runtime.evaluate", json!({ "expression": "document.readyState=='complete'&&!!navigator.mediaDevices", "returnByValue": true }))?;
+        if answer(&mut c, n)?["result"]["value"] == true {
+            break;
+        }
+        if Instant::now() > until {
+            return Err("Ton-Seite lädt nicht".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    c.send("Runtime.enable", json!({}))?;
+    c.send("Runtime.addBinding", json!({ "name": "pcm" }))?;
+    let n = c.send("Runtime.evaluate", json!({ "expression": LISTEN, "awaitPromise": true, "userGesture": true, "returnByValue": true }))?;
+    answer(&mut c, n)?;
+    std::thread::spawn(move || {
+        while let Ok(m) = c.next() {
+            let Some(m) = m else { continue };
+            if m["method"] == "Runtime.bindingCalled" {
+                let raw = unbase64(m["params"]["payload"].as_str().unwrap_or(""));
+                if raw.is_empty() {
+                    break;
+                }
+                let v: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                crate::audio::push_samples(&sound, &v, 0.5);
+            }
+        }
+        lost.store(true, Ordering::Relaxed);
+    });
     Ok(())
 }
 
@@ -294,5 +393,37 @@ mod tests {
         let mut big = vec![0x02, 126, 1, 0];
         big.extend([0u8; 256]);
         assert_eq!(frame_in(&big).unwrap(), Some((2, false, 4, 260)));
+    }
+
+    /// Real test: a page with a very quiet 440 Hz tone; its sound must arrive here and must not
+    /// reach the speakers. Needs Edge or Chrome.
+    #[test]
+    fn sound_of_a_page() {
+        if crate::media::find_browser().is_none() {
+            return;
+        }
+        let html = "data:text/html,<title>x</title><script>const a=new AudioContext(),o=a.createOscillator(),g=a.createGain();o.frequency.value=440;g.gain.value=.002;o.connect(g).connect(a.destination);o.start()</script>";
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stop, sound) = (Arc::new(AtomicBool::new(false)), crate::audio::new_buf());
+        live(1, html.into(), 1.0, false, stop.clone(), tx, sound.clone());
+        let until = Instant::now() + Duration::from_secs(25);
+        let mut got = Vec::new();
+        while got.len() < 288_000 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+            let new: Vec<f32> = sound.lock().unwrap().drain(..).collect();
+            let quiet = if got.is_empty() { new.iter().take_while(|v| **v == 0.0).count() & !1 } else { 0 };
+            got.extend(&new[quiet..]);
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(rx.try_iter().any(|p| p.1.is_ok()), "kein Bild");
+        assert!(got.len() >= 288_000, "nur {} Werte", got.len());
+        // the browser first matches its speed to the sound clock, so the third second counts
+        let left: Vec<f32> = got.iter().step_by(2).skip(96_000).take(48_000).copied().collect();
+        let cross = left.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        assert!((435..=445).contains(&cross), "{cross} Schwingungen");
+        let jumps = left.windows(3).filter(|w| (w[2] - 2.0 * w[1] + w[0]).abs() > 0.00004).count();
+        assert_eq!(jumps, 0, "Aussetzer");
+        let peak = left.iter().fold(0f32, |a, v| a.max(v.abs()));
+        assert!((0.0015..0.0025).contains(&peak), "{peak}");
     }
 }

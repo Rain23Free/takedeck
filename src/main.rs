@@ -22,6 +22,7 @@ mod loudness;
 mod vcam;
 mod files;
 mod pool;
+mod tie;
 mod warp;
 mod web;
 

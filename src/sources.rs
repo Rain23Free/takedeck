@@ -414,7 +414,7 @@ impl SourceKind {
         }
     }
     pub fn has_audio(&self) -> bool {
-        matches!(self, SourceKind::Device { audio, .. } if !audio.is_empty()) || matches!(self, SourceKind::Replay { .. } | SourceKind::Video { .. } | SourceKind::AudioIn { .. } | SourceKind::Bars | SourceKind::Stream { .. } | SourceKind::List { .. } | SourceKind::Net { .. } | SourceKind::Guest { .. })
+        matches!(self, SourceKind::Device { audio, .. } if !audio.is_empty()) || matches!(self, SourceKind::Replay { .. } | SourceKind::Video { .. } | SourceKind::AudioIn { .. } | SourceKind::Bars | SourceKind::Stream { .. } | SourceKind::List { .. } | SourceKind::Net { .. } | SourceKind::Guest { .. } | SourceKind::Web { live: true, .. })
     }
     /// Sources with see-through parts (good for overlays).
     pub fn is_transparent(&self) -> bool {

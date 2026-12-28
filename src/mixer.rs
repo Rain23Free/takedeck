@@ -491,7 +491,7 @@ pub struct MixerApp {
     warn_counts: (u64, u64),
     last_text_poll: f64,
     stingers: Vec<Option<Stinger>>,
-    web_pages: HashMap<u32, (String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    web_pages: HashMap<u32, (String, std::sync::Arc<std::sync::atomic::AtomicBool>, audio::AudioBuf)>,
     midi: Option<crate::midi::Desk>,
     /// NDI/OMT sources being received (settings key, receiver, last picture number).
     net_recvs: HashMap<u32, (String, crate::netvideo::NetRecv, u64)>,
@@ -1201,7 +1201,7 @@ impl MixerApp {
         self.stop_feed(id);
         self.net_recvs.remove(&id);
         self.loopbacks.remove(&id);
-        if let Some((_, stop)) = self.web_pages.remove(&id) {
+        if let Some((_, stop, _)) = self.web_pages.remove(&id) {
             stop.store(true, Ordering::Relaxed);
         }
         self.probing.remove(&id);
@@ -1624,6 +1624,28 @@ impl MixerApp {
             Some(d) => d.rx.try_iter().collect(),
             None => return,
         };
+        let lamps: Vec<(u32, u8)> = if self.settings.midi_lamps {
+            let [off, on, air] = self.settings.midi_lamp;
+            let mut l: Vec<(u32, u8)> = Vec::new();
+            for m in self.settings.midi_map.iter().filter(|m| m.key != 0) {
+                let v = [off, on, air][self.action_state(m.action, &m.cmd) as usize];
+                // several functions on one key: it shines as soon as one of them is on
+                match l.iter_mut().find(|e| e.0 == m.key) {
+                    Some(e) if e.1 == off => e.1 = v,
+                    Some(_) => {}
+                    None => l.push((m.key, v)),
+                }
+            }
+            l
+        } else {
+            vec![]
+        };
+        if let Some(d) = &mut self.midi {
+            for m in &msgs {
+                d.touched(m.key);
+            }
+            d.lights(&lamps);
+        }
         for m in msgs {
             let last = self.midi_last.insert(m.key, m.value).unwrap_or(0);
             let ctrl = crate::midi::is_controller(m.key);
@@ -1684,7 +1706,7 @@ impl MixerApp {
                 }
             }
         }
-        self.web_pages.retain(|id, (key, stop)| {
+        self.web_pages.retain(|id, (key, stop, _)| {
             let keep = wanted.get(id).is_some_and(|w| w.0 == *key);
             if !keep {
                 stop.store(true, Ordering::Relaxed);
@@ -1694,12 +1716,13 @@ impl MixerApp {
         for (id, (key, url, secs, tr, live, zoom)) in wanted {
             if !self.web_pages.contains_key(&id) {
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let sound = audio::new_buf();
                 if live {
-                    crate::browser::live(id, url, zoom, tr, stop.clone(), self.img_tx.clone());
+                    crate::browser::live(id, url, zoom, tr, stop.clone(), self.img_tx.clone(), sound.clone());
                 } else {
                     media::web_worker(id, url, secs, tr, zoom, stop.clone(), self.img_tx.clone());
                 }
-                self.web_pages.insert(id, (key, stop));
+                self.web_pages.insert(id, (key, stop, sound));
             }
         }
     }
@@ -3400,6 +3423,50 @@ impl MixerApp {
         }
     }
 
+    /// Is the function of a key on at the moment? 0 = no, 1 = yes, 2 = on air.
+    fn action_state(&self, a: ShortAction, cmd: &str) -> u8 {
+        let source = |i: Option<&Input>| match i {
+            Some(i) if self.on_air().contains(&i.id) => 2,
+            Some(i) if self.preview == Some(i.id) => 1,
+            _ => 0,
+        };
+        let live = |on: bool| if on { 2 } else { 0 };
+        match a {
+            ShortAction::Transition(_) => self.auto.is_some() as u8,
+            ShortAction::Ftb => live(self.ftb_on),
+            ShortAction::OverlayPreview(n) => live(self.overlays.get(n as usize).is_some_and(|o| o.id.is_some())),
+            ShortAction::Record => live(self.recording.is_some()),
+            ShortAction::Stream => live(self.stream != StreamState::Off),
+            ShortAction::Preview(n) => source(self.inputs.get(n as usize)),
+            ShortAction::Script(n) => self.settings.scripts.get(n as usize).is_some_and(|s| self.scripts_running.iter().any(|r| r.name == s.name)) as u8,
+            ShortAction::PlayPause => self.get(self.preview).is_some_and(|i| i.kind.is_feed() && !i.paused) as u8,
+            ShortAction::Cut | ShortAction::OverlaysOff | ShortAction::Snapshot | ShortAction::Replay => 0,
+            ShortAction::Command => {
+                // the first command that has a state decides
+                for line in cmd.split([';', '\n']) {
+                    let w: Vec<String> = line.split_whitespace().map(|w| w.to_lowercase()).collect();
+                    let n = |k: usize| w.get(k).and_then(|v| v.parse::<usize>().ok());
+                    let nth = |k: usize| n(k).and_then(|n| self.inputs.get(n.wrapping_sub(1)));
+                    return match w.first().map(|s| s.as_str()) {
+                        Some("sendung" | "vorschau") => source(nth(1)),
+                        Some("einblendung") => {
+                            let shown = n(1).and_then(|k| self.overlays.get(k.wrapping_sub(1))).and_then(|o| o.id);
+                            live(shown.is_some() && nth(2).is_none_or(|i| shown == Some(i.id)))
+                        }
+                        Some("schwarzblende") => live(self.ftb_on),
+                        Some("aufnahme") => live(self.recording.is_some()),
+                        Some("stream") => live(self.stream != StreamState::Off),
+                        Some("mehrfach") => live(self.single_rec.is_some()),
+                        Some("ton") => nth(1).is_some_and(|i| i.audio_on) as u8,
+                        Some("vorhören") => nth(1).is_some_and(|i| i.solo) as u8,
+                        _ => continue,
+                    };
+                }
+                0
+            }
+        }
+    }
+
     fn run_short(&mut self, a: ShortAction) {
         match a {
             ShortAction::Transition(n) => self.start_transition(n as usize),
@@ -4474,6 +4541,7 @@ impl MixerApp {
                     .get(&inp.id)
                     .map(|a| audio::StripSrc::Buf(a.buf.clone()))
                     .or_else(|| self.loopbacks.get(&inp.id).map(|l| audio::StripSrc::Buf(l.buf.clone()))),
+                SourceKind::Web { .. } => self.web_pages.get(&inp.id).map(|w| audio::StripSrc::Buf(w.2.clone())),
                 SourceKind::Guest { slot } => Some(audio::StripSrc::Buf(self.guest_shared.slots[((*slot).clamp(1, 4) - 1) as usize].audio.clone())),
                 _ => None,
             };
