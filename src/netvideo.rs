@@ -714,12 +714,12 @@ fn to_planar(v: &[f32]) -> Vec<f32> {
     out
 }
 
-/// Waits for the next frame time; returns the newest picture of the slot (or black).
-fn next_picture(slot: &FrameSlot, w: u32, h: u32, black: &Arc<Vec<u8>>) -> Arc<Vec<u8>> {
-    match slot.lock().unwrap().clone() {
-        Some(f) if f.len() == (w * h * 4) as usize => f,
-        _ => black.clone(),
+/// The next picture in order, otherwise the last one again.
+fn next_picture(q: &crate::media::InOrder, last: &mut Arc<Vec<u8>>, latest: Instant) -> Arc<Vec<u8>> {
+    if let Some(f) = q.next(latest) {
+        *last = f;
     }
+    last.clone()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -727,7 +727,8 @@ fn send_ndi(name: &str, w: u32, h: u32, fps: f32, slot: &FrameSlot, sound: &Rece
     let l = ndi_lib()?;
     let cname = CString::new(name).map_err(|_| "ungültiger Name")?;
     let cfg = NdiSendCreate { name: cname.as_ptr(), groups: std::ptr::null(), clock_video: true, clock_audio: false };
-    let black = Arc::new(vec![0u8; (w * h * 4) as usize]);
+    let mut last = Arc::new(vec![0u8; (w * h * 4) as usize]);
+    let queue = crate::media::InOrder::new(slot.clone(), (w * h * 4) as usize);
     // SAFETY: calls follow the NDI send API; frame memory stays alive during each call.
     unsafe {
         let s = (l.send_create)(&cfg);
@@ -740,7 +741,7 @@ fn send_ndi(name: &str, w: u32, h: u32, fps: f32, slot: &FrameSlot, sound: &Rece
             if !video {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let pic = next_picture(slot, w, h, &black);
+            let pic = if !video { last.clone() } else { next_picture(&queue, &mut last, Instant::now() + Duration::from_secs_f32(0.6 / fps.clamp(1.0, 240.0))) };
             let v = NdiVideoFrame {
                 xres: w as i32,
                 yres: h as i32,
@@ -792,7 +793,8 @@ fn send_ndi(name: &str, w: u32, h: u32, fps: f32, slot: &FrameSlot, sound: &Rece
 fn send_omt(name: &str, w: u32, h: u32, fps: f32, slot: &FrameSlot, sound: &Receiver<Vec<f32>>, stop: &AtomicBool, state: &Mutex<String>, opts: SendOpts) -> Result<(), String> {
     let l = omt_lib()?;
     let cname = CString::new(name).map_err(|_| "ungültiger Name")?;
-    let black = Arc::new(vec![0u8; (w * h * 4) as usize]);
+    let mut last = Arc::new(vec![0u8; (w * h * 4) as usize]);
+    let queue = crate::media::InOrder::new(slot.clone(), (w * h * 4) as usize);
     // SAFETY: calls follow libomt.h; frame memory stays alive during each call.
     unsafe {
         let s = (l.send_create)(cname.as_ptr(), opts.omt_quality);
@@ -813,7 +815,7 @@ fn send_omt(name: &str, w: u32, h: u32, fps: f32, slot: &FrameSlot, sound: &Rece
             if Instant::now() > next + step * 5 {
                 next = Instant::now() + step; // fell behind: don't rush to catch up
             }
-            let pic = next_picture(slot, w, h, &black);
+            let pic = if !video { last.clone() } else { next_picture(&queue, &mut last, Instant::now() + Duration::from_secs_f32(0.6 / fps.clamp(1.0, 240.0))) };
             for (d, s) in bgra.chunks_exact_mut(4).zip(pic.chunks_exact(4)).filter(|_| video) {
                 d[0] = s[2];
                 d[1] = s[1];

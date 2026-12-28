@@ -781,6 +781,64 @@ pub fn list_devices(ffmpeg: &str) -> Result<(Vec<String>, Vec<String>), String> 
 
 // ------------------------------------------------------------------ Encoder
 
+/// Collects the pictures of a slot in their order, so that a short delay of the graphics card
+/// neither loses a picture nor shows one twice.
+pub struct InOrder {
+    q: Arc<Mutex<std::collections::VecDeque<Arc<Vec<u8>>>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl InOrder {
+    pub fn new(slot: FrameSlot, size: usize) -> InOrder {
+        let o = InOrder { q: Default::default(), stop: Default::default() };
+        let (q, stop) = (o.q.clone(), o.stop.clone());
+        std::thread::spawn(move || {
+            let mut seen: Option<Arc<Vec<u8>>> = None;
+            while !stop.load(Ordering::Relaxed) {
+                let f = slot.lock().unwrap().clone();
+                if let Some(f) = f.filter(|f| f.len() == size && !seen.as_ref().is_some_and(|l| Arc::ptr_eq(l, f))) {
+                    seen = Some(f.clone());
+                    let mut q = q.lock().unwrap();
+                    q.push_back(f);
+                    // the receiver is far behind: keep to the newest ones
+                    if q.len() > 6 {
+                        q.drain(..4);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        o
+    }
+
+    /// Two pictures in stock (or the time is over).
+    pub fn wait_ready(&self, max: Duration, stop: &AtomicBool) {
+        let until = Instant::now() + max;
+        while self.q.lock().unwrap().len() < 2 && Instant::now() < until && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The next picture; waits for it at most until `latest`.
+    pub fn next(&self, latest: Instant) -> Option<Arc<Vec<u8>>> {
+        loop {
+            if let Some(f) = self.q.lock().unwrap().pop_front() {
+                return Some(f);
+            }
+            if Instant::now() >= latest {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl Drop for InOrder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 pub struct Encoder {
     pub target: String,
     /// Frames written and frames that had to repeat the previous picture.
@@ -904,24 +962,16 @@ impl Encoder {
                 }
                 let black = Arc::new(black);
                 let step = Duration::from_secs_f64(1.0 / fps.max(1.0) as f64);
-                let newest = || slot.lock().unwrap().clone().filter(|f| f.len() == size);
-                // a freshly started output needs a moment for its first picture
-                let until = Instant::now() + Duration::from_millis(1500);
-                while newest().is_none() && Instant::now() < until && !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                let queue = InOrder::new(slot, size);
+                // a freshly started output needs a moment for its first pictures
+                queue.wait_ready(Duration::from_millis(1500), &stop);
                 go.store(true, Ordering::Relaxed);
                 let start = Instant::now();
                 let _ = began2.set(start);
                 let mut count = 0u32;
                 let mut next = start;
                 while !stop.load(Ordering::Relaxed) {
-                    let mut frame = newest().unwrap_or_else(|| black.clone());
-                    // the next picture may be a moment late: rather wait than show the old one twice
-                    while last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &frame)) && Instant::now() < next + step.mul_f32(0.6) && !stop.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(1));
-                        frame = newest().unwrap_or_else(|| black.clone());
-                    }
+                    let frame = queue.next(next + step.mul_f32(0.6)).or_else(|| last.clone()).unwrap_or_else(|| black.clone());
                     frames.fetch_add(1, Ordering::Relaxed);
                     if last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &frame)) {
                         repeats.fetch_add(1, Ordering::Relaxed);

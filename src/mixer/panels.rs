@@ -177,12 +177,12 @@ impl MixerApp {
                     ui.close();
                 }
             });
-            if let Some(r) = &self.script {
+            if let Some(r) = self.scripts_running.first() {
                 ui.separator();
                 ui.add(egui::Spinner::new().size(14.0));
-                ui.label(RichText::new(format!("Ablauf „{}“ läuft", r.name)).color(ORANGE));
+                ui.label(RichText::new(if self.scripts_running.len() == 1 { format!("Ablauf „{}“ läuft", r.name) } else { format!("{} Abläufe laufen", self.scripts_running.len()) }).color(ORANGE));
                 if ui.small_button("Stopp").clicked() {
-                    self.script = None;
+                    self.scripts_running.clear();
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

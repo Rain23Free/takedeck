@@ -17,6 +17,7 @@ mod settings;
 mod social;
 mod sources;
 mod streamcfg;
+mod warp;
 mod web;
 
 use std::path::PathBuf;

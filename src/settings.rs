@@ -333,15 +333,20 @@ impl Default for RecCfg {
 }
 pub const DEINTERLACE: [&str; 3] = ["Aus", "Schnell", "Hochwertig"];
 pub const TALLY_HW: [&str; 2] = ["Nur auf dem Bildschirm", "Zusätzlich Handys als Signallicht (Fernsteuerung)"];
-pub const ACT_EVENTS: [&str; 6] = [
+pub const ACT_EVENTS: [&str; 11] = [
     "Quelle geht auf Sendung",
     "Quelle verlässt Sendung",
     "Quelle kommt in Vorschau",
     "Aufnahme startet",
     "Stream startet",
     "Video ist zu Ende",
+    "Aufnahme endet",
+    "Stream endet",
+    "Quelle wird eingeblendet",
+    "Quelle wird ausgeblendet",
+    "TakeDeck ist gestartet",
 ];
-pub const ACT_ACTIONS: [&str; 12] = [
+pub const ACT_ACTIONS: [&str; 13] = [
     "Einblendung an",
     "Einblendung aus",
     "Aufnahme starten",
@@ -354,11 +359,12 @@ pub const ACT_ACTIONS: [&str; 12] = [
     "Video anhalten",
     "Livestream starten",
     "Livestream stoppen",
+    "Eigener Befehl",
 ];
 
 /// Events that belong to one source.
 pub fn event_has_input(e: usize) -> bool {
-    e <= 2 || e == 5
+    e <= 2 || e == 5 || e == 8 || e == 9
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -650,6 +656,8 @@ pub enum ShortAction {
     Script(u8),
     Replay,
     PlayPause,
+    /// Own commands (see Abläufe).
+    Command,
 }
 
 impl ShortAction {
@@ -666,6 +674,7 @@ impl ShortAction {
             ShortAction::Preview(n) => format!("Quelle {} in die Vorschau", n + 1),
             ShortAction::Script(n) => format!("Ablauf {} starten", n + 1),
             ShortAction::Replay => "Wiederholung zeigen".into(),
+            ShortAction::Command => "Eigener Befehl …".into(),
             ShortAction::PlayPause => "Video in der Vorschau abspielen/anhalten".into(),
         }
     }
@@ -691,6 +700,7 @@ impl ShortAction {
         }
         v.push(ShortAction::Replay);
         v.push(ShortAction::PlayPause);
+        v.push(ShortAction::Command);
         v
     }
 }
@@ -699,6 +709,18 @@ impl ShortAction {
 pub struct Shortcut {
     pub key: String,
     pub action: ShortAction,
+    #[serde(default)]
+    pub cmd: String,
+}
+
+impl Shortcut {
+    pub fn what(&self) -> String {
+        if self.action == ShortAction::Command {
+            self.cmd.clone()
+        } else {
+            self.action.label()
+        }
+    }
 }
 
 /// One MIDI key/knob and what it does.
@@ -706,6 +728,8 @@ pub struct Shortcut {
 pub struct MidiMap {
     pub key: u32,
     pub action: ShortAction,
+    #[serde(default)]
+    pub cmd: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -717,6 +741,7 @@ pub struct Activator {
     pub action: usize,
     pub n: usize,
     pub target: u32,
+    pub cmd: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -982,6 +1007,8 @@ pub struct Settings {
     // Web-Controller
     pub web_enabled: bool,
     pub web_port: u16,
+    /// Port for the simple text control (0 = off).
+    pub line_port: u16,
     pub web_password: String,
     // Video call guests (browser)
     pub guest_enabled: bool,
@@ -1023,20 +1050,20 @@ impl Default for Settings {
     fn default() -> Self {
         use egui::Key;
         let mut shortcuts = vec![
-            Shortcut { key: Key::Space.name().into(), action: ShortAction::Transition(0) },
-            Shortcut { key: Key::Enter.name().into(), action: ShortAction::Cut },
-            Shortcut { key: Key::B.name().into(), action: ShortAction::Ftb },
-            Shortcut { key: Key::F1.name().into(), action: ShortAction::OverlayPreview(0) },
-            Shortcut { key: Key::F2.name().into(), action: ShortAction::OverlayPreview(1) },
-            Shortcut { key: Key::F3.name().into(), action: ShortAction::OverlayPreview(2) },
-            Shortcut { key: Key::F4.name().into(), action: ShortAction::OverlayPreview(3) },
-            Shortcut { key: Key::Escape.name().into(), action: ShortAction::OverlaysOff },
+            Shortcut { key: Key::Space.name().into(), action: ShortAction::Transition(0), cmd: String::new() },
+            Shortcut { key: Key::Enter.name().into(), action: ShortAction::Cut, cmd: String::new() },
+            Shortcut { key: Key::B.name().into(), action: ShortAction::Ftb, cmd: String::new() },
+            Shortcut { key: Key::F1.name().into(), action: ShortAction::OverlayPreview(0), cmd: String::new() },
+            Shortcut { key: Key::F2.name().into(), action: ShortAction::OverlayPreview(1), cmd: String::new() },
+            Shortcut { key: Key::F3.name().into(), action: ShortAction::OverlayPreview(2), cmd: String::new() },
+            Shortcut { key: Key::F4.name().into(), action: ShortAction::OverlayPreview(3), cmd: String::new() },
+            Shortcut { key: Key::Escape.name().into(), action: ShortAction::OverlaysOff, cmd: String::new() },
         ];
         let nums = [
             Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9,
         ];
         for (i, k) in nums.iter().enumerate() {
-            shortcuts.push(Shortcut { key: k.name().into(), action: ShortAction::Preview(i as u8) });
+            shortcuts.push(Shortcut { key: k.name().into(), action: ShortAction::Preview(i as u8), cmd: String::new() });
         }
         Settings {
             streams: [
@@ -1110,6 +1137,7 @@ impl Default for Settings {
             audio_out: [0, 0, 0],
             web_enabled: false,
             web_port: 8088,
+            line_port: 8089,
             web_password: String::new(),
             guest_enabled: false,
             guest_port: 8443,
@@ -2189,14 +2217,15 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
             note(ui, "Die Farben stellst du unter „Darstellung“ ein. Als Signallicht für Kameraleute dient jedes Handy: unter „Fernsteuerung“ die Adresse mit /tally öffnen.");
         }
         Page::Tastenkuerzel => {
-            note(ui, "„Ändern“ klicken und dann die gewünschte Taste drücken.");
+            note(ui, "„Ändern“ klicken und dann die gewünschte Taste drücken – auch zusammen mit Strg, Umschalt oder Alt. „Eigener Befehl“ kann alles, was Abläufe können.");
             ui.add_space(6.0);
             let mut remove = None;
             let acts = ShortAction::all();
             egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
-                egui::Grid::new("g_keys").num_columns(4).striped(true).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+                egui::Grid::new("g_keys").num_columns(5).striped(true).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
                     ui.label(RichText::new("Taste").strong());
                     ui.label(RichText::new("Funktion").strong());
+                    ui.label("");
                     ui.label("");
                     ui.label("");
                     ui.end_row();
@@ -2211,6 +2240,7 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
                                     ui.selectable_value(&mut sc.action, *a, a.label());
                                 }
                             });
+                        command_field(ui, sc.action, &mut sc.cmd);
                         if ui.button("Ändern").clicked() {
                             req.capture_key = Some(i);
                         }
@@ -2226,7 +2256,7 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
             }
             ui.add_space(6.0);
             if ui.button("+ Neues Tastenkürzel").clicked() {
-                s.shortcuts.push(Shortcut { key: String::new(), action: ShortAction::Cut });
+                s.shortcuts.push(Shortcut { key: String::new(), action: ShortAction::Cut, cmd: String::new() });
                 req.capture_key = Some(s.shortcuts.len() - 1);
             }
         }
@@ -2277,9 +2307,10 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
             ui.add_space(8.0);
             let mut remove = None;
             let acts = ShortAction::all();
-            egui::Grid::new("g_midimap").num_columns(4).striped(true).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+            egui::Grid::new("g_midimap").num_columns(5).striped(true).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
                 ui.label(RichText::new("Taste am Pult").strong());
                 ui.label(RichText::new("Funktion").strong());
+                ui.label("");
                 ui.label("");
                 ui.label("");
                 ui.end_row();
@@ -2291,6 +2322,7 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
                             ui.selectable_value(&mut m.action, *a, a.label());
                         }
                     });
+                    command_field(ui, m.action, &mut m.cmd);
                     if ui.button("Anlernen").clicked() {
                         req.midi_learn = Some(i);
                     }
@@ -2305,7 +2337,7 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
             }
             ui.add_space(6.0);
             if ui.button("+ Neue Pult-Taste").clicked() {
-                s.midi_map.push(MidiMap { key: 0, action: ShortAction::Cut });
+                s.midi_map.push(MidiMap { key: 0, action: ShortAction::Cut, cmd: String::new() });
                 req.midi_learn = Some(s.midi_map.len() - 1);
             }
         }
@@ -2341,6 +2373,9 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
                                     let names: Vec<&str> = script_names.iter().map(|s| s.as_str()).collect();
                                     combo(ui, &format!("an{i}"), &mut a.n, &names, 160.0);
                                 }
+                                12 => {
+                                    ui.add(egui::TextEdit::singleline(&mut a.cmd).desired_width(260.0).hint_text(CMD_HINT)).on_hover_text(CMD_TIP);
+                                }
                                 5..=9 => input_combo(ui, ("at", i), &mut a.target, info.inputs, "(wählen)", 140.0),
                                 _ => {}
                             }
@@ -2357,10 +2392,21 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
             }
         }
         Page::Skripte => {
-            note(
-                ui,
-                "Ein Ablauf führt Befehle nacheinander aus, einen pro Zeile: Schnitt · Übergang 1–4 · Vorschau N · Sendung N · Warten MS · Einblendung 1–8 N · Einblendung 1–8 aus · Schwarzblende · Aufnahme · Stream · Mehrfach · Ablaufliste [N] · Ablaufliste weiter/zurück · Momentaufnahme · Video N play/pause/anfang/sprung SEK · Countdown N start/stopp/zurück · Lautstärke N PROZENT · Summe PROZENT · Ton N an/aus/auto · Text N NEUER TEXT · Wiederholung · Liste N weiter/zurück · Name N weiter/zurück · Kamera N position P / speichern P / grundstellung   (N = Nummer der Quelle, MS = Millisekunden)",
-            );
+            note(ui, "Ein Ablauf führt Befehle nacheinander aus, einen pro Zeile. Mehrere Abläufe können gleichzeitig laufen. N ist die Nummer der Quelle oder ihr Name in Anführungszeichen.");
+            egui::CollapsingHeader::new("Alle Befehle").id_salt("allcmds").show(ui, |ui| {
+                ui.label(RichText::new("Klick kopiert den Befehl.").small().color(Color32::from_gray(160)));
+                egui::ScrollArea::vertical().id_salt("cmdscroll").max_height(190.0).show(ui, |ui| {
+                    egui::Grid::new("g_cmds").num_columns(2).striped(true).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
+                        for (c, what) in COMMANDS {
+                            if ui.add(egui::Button::new(RichText::new(c).monospace().size(12.0)).frame(false)).on_hover_text("Klick kopiert").clicked() {
+                                ui.ctx().copy_text(c.to_string());
+                            }
+                            ui.label(RichText::new(what).size(12.0));
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
             ui.add_space(6.0);
             let sel = info.script_sel;
             ui.horizontal_top(|ui| {
@@ -2445,7 +2491,72 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
     }
 }
 
+const CMD_HINT: &str = "z. B. Vorschau 2; Übergang Würfel 800";
+const CMD_TIP: &str = "Ein oder mehrere Befehle, getrennt durch „;“. Alle Befehle stehen unter Einstellungen → Abläufe.";
+
+fn command_field(ui: &mut egui::Ui, action: ShortAction, cmd: &mut String) {
+    if action == ShortAction::Command {
+        ui.add(egui::TextEdit::singleline(cmd).desired_width(230.0).hint_text(CMD_HINT)).on_hover_text(CMD_TIP);
+    } else {
+        ui.label("");
+    }
+}
+
+/// All commands: how they are written and what they do.
+pub const COMMANDS: [(&str, &str); 47] = [
+    ("Schnitt", "Vorschau hart auf Sendung schneiden"),
+    ("Übergang 1–4", "eingestellten Übergang starten (wartet, bis er fertig ist)"),
+    ("Übergang ART [MS]", "bestimmten Übergang starten, z. B. Übergang Würfel 800"),
+    ("Hebel PROZENT", "Überblend-Hebel stellen (100 = umgeschaltet)"),
+    ("Vorschau N", "Quelle in die Vorschau (auch: Vorschau weiter / zurück)"),
+    ("Sendung N", "Quelle sofort auf Sendung"),
+    ("Einblendung 1–8 N", "Quelle einblenden; Einblendung 1 aus nimmt sie heraus"),
+    ("Einblendungen aus", "alle Einblendungen herausnehmen"),
+    ("Schwarzblende [an/aus]", "auf Schwarz blenden und zurück"),
+    ("Aufnahme [an/aus]", "Aufnahme starten / beenden"),
+    ("Stream [an/aus]", "Livestream starten / beenden"),
+    ("Mehrfach", "Mehrfach-Aufnahme starten / beenden"),
+    ("Momentaufnahme", "Bild der Sendung speichern"),
+    ("Ausgabefenster 1–2 [an/aus]", "Vollbild-Ausgabe schalten"),
+    ("Video N play/pause/umschalten/anfang", "Video steuern"),
+    ("Video N sprung SEK", "an eine Stelle springen"),
+    ("Liste N weiter/zurück", "nächstes Video, Bild oder Namen zeigen"),
+    ("Standbild N [an/aus]", "Bild der Quelle anhalten"),
+    ("Countdown N start/stopp/zurück", "Countdown steuern"),
+    ("Text N NEUER TEXT", "Text eines Titels setzen (eigene Titel: Zeile 1 | Zeile 2)"),
+    ("Feld N NR TEXT", "nur Zeile NR eines Titels setzen"),
+    ("Zähler N +1 [NR]", "Punktestand in Zeile NR ändern; Zähler N 0 setzt auf 0"),
+    ("Umbenennen N NAME", "Quelle umbenennen"),
+    ("Bild N zoom PROZENT [MS]", "Bildgröße; mit MS als weiche Fahrt"),
+    ("Bild N x/y PROZENT [MS]", "Bild verschieben"),
+    ("Bild N drehung GRAD [MS]", "Bild drehen"),
+    ("Bild N helligkeit/kontrast/sättigung/gamma/farbton WERT", "Farbe ändern"),
+    ("Bild N zurück", "Größe, Lage und Farbe zurücksetzen"),
+    ("Lautstärke N PROZENT", "Regler einer Quelle"),
+    ("Tonblende N PROZENT MS", "Regler langsam bewegen"),
+    ("Summe PROZENT", "Summenregler"),
+    ("Ton N an/aus/auto", "Ton einer Quelle schalten"),
+    ("Vorhören N [an/aus]", "Quelle auf dem Kopfhörer abhören"),
+    ("Wiederholung", "Wiederholung zeigen (weitere: anfang, ende, letzte SEK, kamera N, tempo PROZENT)"),
+    ("Mischung N schnitt/blende/vorschau Q/sendung Q", "zusätzliche Bildmischung steuern"),
+    ("Kamera N position P", "Schwenkkamera auf Position fahren (auch speichern P, grundstellung)"),
+    ("Daten K weiter/zurück/zeile Z/neu", "Datenquelle weiterschalten"),
+    ("Ablaufliste [N/weiter/zurück]", "Ablaufliste starten, weiterschalten"),
+    ("Ablauf NAME", "anderen Ablauf starten; Ablauf stopp [NAME] beendet"),
+    ("Meldung TEXT", "Hinweis im Programm zeigen"),
+    ("Warten MS", "so viele Millisekunden warten"),
+    ("Setze NAME = WERT", "Wert merken; auch Setze NAME + 1. Mit {NAME} einsetzen"),
+    ("Wenn A = B … Sonst … Ende", "nur ausführen, wenn es stimmt (=, !=, <, >, <=, >=, enthält, und, oder)"),
+    ("Wiederhole 5 … Ende", "mehrmals ausführen; Wiederhole immer läuft bis zum Stopp"),
+    ("Solange A < B … Ende", "wiederholen, solange es stimmt"),
+    ("Abbruch / Schluss", "Wiederholung verlassen / Ablauf beenden"),
+    ("{sendung} {vorschau} {aufnahme} {stream} {uhr} {rest N} {text N NR} {zufall 1 6}", "Werte des Programms, überall einsetzbar"),
+];
+
 pub fn key_label(name: &str) -> String {
+    if let Some((mods, key)) = name.rsplit_once('+').filter(|(m, k)| !m.is_empty() && !k.is_empty()) {
+        return format!("{} + {}", mods.replace('+', " + "), key_label(key));
+    }
     if name.is_empty() {
         return "—".into();
     }

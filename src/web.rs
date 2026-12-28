@@ -3,6 +3,12 @@
 //! - `/tally?n=3`   full-screen signal light for source 3 (red = on air, green = preview)
 //! - `/api/state`   current state as JSON
 //! - `/api/cmd?c=…` runs one Ablauf command (e.g. `Sendung 2`, `Übergang 1`, `Aufnahme`)
+//! - `/api/state.xml` the same as XML
+//!
+//! Text control for button panels and own programs (own port, one command per line):
+//! every line is an Ablauf command and is answered with `OK` or `FEHLER …`; `ABO` reports
+//! `SIGNAL 0120…` (one digit per source: 0 free, 1 on air, 2 preview) and `STAND …` on every
+//! change, `ZUSTAND` answers with the state as one line of JSON, `KENNWORT …` signs in.
 //! A password (if set) is asked by the browser (HTTP Basic).
 
 use std::io::{BufRead, BufReader, Write};
@@ -22,6 +28,22 @@ pub struct WebInput {
     pub program: bool,
     pub preview: bool,
     pub sound: bool,
+    pub volume: f32,
+    pub paused: bool,
+    pub position: f64,
+    pub duration: f64,
+}
+
+/// A command from outside and where the answer goes.
+pub struct Cmd {
+    pub line: String,
+    pub reply: Sender<Result<(), String>>,
+}
+
+fn ask(cmds: &Sender<Cmd>, line: &str) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    cmds.send(Cmd { line: line.to_string(), reply: tx }).map_err(|_| "TakeDeck wird beendet".to_string())?;
+    rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| Err("TakeDeck antwortet nicht".into()))
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -32,19 +54,154 @@ pub struct WebState {
     pub black: bool,
     pub overlays: [usize; 8],
     pub transitions: Vec<String>,
+    pub scripts: Vec<String>,
+    pub master: f32,
+    pub variables: std::collections::BTreeMap<String, String>,
+}
+
+fn xml(s: &str) -> String {
+    let s: String = s.chars().filter(|c| *c >= ' ' || *c == '\n').collect();
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\n', "&#10;")
+}
+
+impl WebState {
+    pub fn to_xml(&self) -> String {
+        let mut o = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<takedeck version=\"{}\">\n", env!("CARGO_PKG_VERSION"));
+        o += &format!(" <status aufnahme=\"{}\" stream=\"{}\" schwarz=\"{}\" summe=\"{}\"/>\n <quellen>\n", self.recording, self.streaming, self.black, self.master);
+        for i in &self.inputs {
+            o += &format!(
+                "  <quelle nr=\"{}\" name=\"{}\" art=\"{}\" sendung=\"{}\" vorschau=\"{}\" ton=\"{}\" lautstaerke=\"{}\" pause=\"{}\" position=\"{:.2}\" laenge=\"{:.2}\"/>\n",
+                i.n, xml(&i.name), xml(&i.kind), i.program, i.preview, i.sound, i.volume, i.paused, i.position, i.duration
+            );
+        }
+        o += " </quellen>\n <einblendungen>\n";
+        for (k, n) in self.overlays.iter().enumerate() {
+            o += &format!("  <einblendung kanal=\"{}\" quelle=\"{n}\"/>\n", k + 1);
+        }
+        o += " </einblendungen>\n <werte>\n";
+        for (k, v) in &self.variables {
+            o += &format!("  <wert name=\"{}\">{}</wert>\n", xml(k), xml(v));
+        }
+        o + " </werte>\n</takedeck>\n"
+    }
+
+    fn signal(&self) -> String {
+        self.inputs.iter().map(|i| if i.program { '1' } else if i.preview { '2' } else { '0' }).collect()
+    }
+
+    fn short(&self) -> String {
+        let b = |v: bool| if v { "an" } else { "aus" };
+        format!("aufnahme={} stream={} schwarz={} einblendungen={}", b(self.recording), b(self.streaming), b(self.black), self.overlays.map(|n| n.to_string()).join(","))
+    }
+}
+
+/// One connection of the text control.
+fn lines(s: TcpStream, state: &Arc<Mutex<WebState>>, cmds: &Sender<Cmd>, pw: &str, stop: &AtomicBool) {
+    let _ = s.set_read_timeout(Some(Duration::from_millis(30)));
+    let Ok(mut out) = s.try_clone() else { return };
+    let mut inp = s;
+    let mut buf: Vec<u8> = Vec::new();
+    let (mut allowed, mut abo) = (pw.is_empty(), false);
+    let mut told = (String::new(), String::new());
+    let mut part = [0u8; 2048];
+    if writeln!(out, "TAKEDECK {}{}", env!("CARGO_PKG_VERSION"), if allowed { "" } else { " KENNWORT" }).is_err() {
+        return;
+    }
+    while !stop.load(Ordering::Relaxed) {
+        match std::io::Read::read(&mut inp, &mut part) {
+            Ok(0) => return,
+            Ok(n) => buf.extend(&part[..n]),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(_) => return,
+        }
+        if buf.len() > 64_000 {
+            return; // nobody writes lines that long
+        }
+        while let Some(p) = buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=p).collect();
+            let line = String::from_utf8_lossy(&line).trim().to_string();
+            if line.is_empty() {
+                continue;
+            }
+            let (word, rest) = line.split_once(' ').unwrap_or((&line, ""));
+            let answer = match word.to_uppercase().as_str() {
+                "KENNWORT" => {
+                    allowed = allowed || rest == pw;
+                    if !allowed {
+                        std::thread::sleep(Duration::from_millis(500)); // no quick guessing
+                    }
+                    if allowed { "OK".to_string() } else { "FEHLER falsches Kennwort".into() }
+                }
+                "TSCHÜSS" | "QUIT" => return,
+                _ if !allowed => "FEHLER zuerst KENNWORT …".into(),
+                "ABO" => {
+                    abo = !rest.eq_ignore_ascii_case("aus");
+                    told = Default::default();
+                    "OK".into()
+                }
+                "ZUSTAND" => serde_json::to_string(&*state.lock().unwrap()).unwrap_or_default(),
+                _ => match ask(cmds, &line) {
+                    Ok(()) => "OK".into(),
+                    Err(e) => format!("FEHLER {}", e.replace('\n', " ")),
+                },
+            };
+            if writeln!(out, "{answer}").is_err() {
+                return;
+            }
+        }
+        if abo {
+            let now = {
+                let s = state.lock().unwrap();
+                (s.signal(), s.short())
+            };
+            if now.0 != told.0 && writeln!(out, "SIGNAL {}", now.0).is_err() {
+                return;
+            }
+            if now.1 != told.1 && writeln!(out, "STAND {}", now.1).is_err() {
+                return;
+            }
+            told = now;
+        }
+    }
 }
 
 pub struct WebServer {
     stop: Arc<AtomicBool>,
     pub port: u16,
+    pub line_port: u16,
     pub password: String,
     pub error: Arc<Mutex<String>>,
 }
 
 impl WebServer {
-    pub fn start(port: u16, password: String, state: Arc<Mutex<WebState>>, cmds: Sender<String>) -> WebServer {
+    pub fn start(port: u16, line_port: u16, password: String, state: Arc<Mutex<WebState>>, cmds: Sender<Cmd>) -> WebServer {
         let stop = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(String::new()));
+        if line_port > 0 {
+            let (stop, error, pw, state, cmds) = (stop.clone(), error.clone(), password.clone(), state.clone(), cmds.clone());
+            std::thread::spawn(move || {
+                let l = match TcpListener::bind(("0.0.0.0", line_port)) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        *error.lock().unwrap() = format!("Port {line_port} (Text-Steuerung) ist belegt oder gesperrt: {e}");
+                        return;
+                    }
+                };
+                let _ = l.set_nonblocking(true);
+                while !stop.load(Ordering::Relaxed) {
+                    match l.accept() {
+                        Ok((s, _)) => {
+                            let (state, cmds, pw, stop) = (state.clone(), cmds.clone(), pw.clone(), stop.clone());
+                            std::thread::spawn(move || {
+                                let _ = s.set_nonblocking(false);
+                                lines(s, &state, &cmds, &pw, &stop);
+                            });
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(40)),
+                    }
+                }
+            });
+        }
         {
             let (stop, error, pw) = (stop.clone(), error.clone(), password.clone());
             std::thread::spawn(move || {
@@ -71,7 +228,7 @@ impl WebServer {
                 }
             });
         }
-        WebServer { stop, port, password, error }
+        WebServer { stop, port, line_port, password, error }
     }
 }
 
@@ -97,7 +254,7 @@ fn find_ip() -> String {
         .unwrap_or_else(|_| "127.0.0.1".into())
 }
 
-fn handle(mut s: TcpStream, state: &Arc<Mutex<WebState>>, cmds: &Sender<String>, pw: &str) {
+fn handle(mut s: TcpStream, state: &Arc<Mutex<WebState>>, cmds: &Sender<Cmd>, pw: &str) {
     let mut r = BufReader::new(match s.try_clone() {
         Ok(c) => c,
         Err(_) => return,
@@ -143,10 +300,11 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<WebState>>, cmds: &Sender<String>,
             let st = state.lock().unwrap().clone();
             ("application/json", serde_json::to_vec(&st).unwrap_or_default())
         }
+        "/api/state.xml" => ("application/xml; charset=utf-8", state.lock().unwrap().to_xml().into_bytes()),
         "/api/cmd" => match param("c") {
             Some(c) if !c.trim().is_empty() => {
-                let _ = cmds.send(c);
-                ("text/plain; charset=utf-8", b"OK".to_vec())
+                let answer = ask(cmds, &c).map_or_else(|e| format!("Fehler: {e}"), |_| "OK".into());
+                ("text/plain; charset=utf-8", answer.into_bytes())
             }
             _ => ("text/plain; charset=utf-8", b"Befehl fehlt (?c=...)".to_vec()),
         },
@@ -238,16 +396,20 @@ button:active{filter:brightness(1.4)} .row{padding:0 14px;display:flex;flex-wrap
 <div class="row"><button onclick="cmd('Schnitt')">Schnitt</button><button id="ftb" onclick="cmd('Schwarzblende')">Schwarzblende</button>
 <button id="rec" onclick="cmd('Aufnahme')">Aufnahme</button><button id="live" onclick="cmd('Stream')">Livestream</button>
 <button onclick="cmd('Wiederholung')">Wiederholung</button><button onclick="cmd('Momentaufnahme')">Momentaufnahme</button></div>
+<h2>Abläufe</h2><div class="row" id="scr"></div>
 <h2>Quellen</h2><div class="grid" id="inputs"></div>
 <div id="msg"></div>
 <script>
 let st=null;
-function cmd(c){fetch('/api/cmd?c='+encodeURIComponent(c)).then(()=>{flash(c);setTimeout(load,150)})}
-function flash(t){const m=document.getElementById('msg');m.textContent='✓ '+t;m.style.display='block';clearTimeout(m._t);m._t=setTimeout(()=>m.style.display='none',900)}
+function cmd(c){fetch('/api/cmd?c='+encodeURIComponent(c)).then(r=>r.text()).then(t=>{flash(t=='OK'?'✓ '+c:t);setTimeout(load,60)}).catch(()=>flash('Keine Verbindung zu TakeDeck'))}
+function flash(t){const m=document.getElementById('msg');m.textContent=t;m.style.display='block';clearTimeout(m._t);m._t=setTimeout(()=>m.style.display='none',t[0]=='✓'?900:4000)}
 function load(){fetch('/api/state').then(r=>r.json()).then(s=>{st=s;draw();document.getElementById('st').textContent='verbunden'}).catch(()=>document.getElementById('st').textContent='keine Verbindung')}
 function draw(){
  const tr=document.getElementById('trans');tr.innerHTML='';
  st.transitions.forEach((t,i)=>{const b=document.createElement('button');b.className='blue';b.textContent=(i+1)+' · '+t;b.onclick=()=>cmd('Übergang '+(i+1));tr.appendChild(b)});
+ const sc=document.getElementById('scr');sc.innerHTML='';
+ st.scripts.forEach((t,i)=>{const b=document.createElement('button');b.textContent='▶ '+t;b.onclick=()=>cmd('Ablauf '+(i+1));sc.appendChild(b)});
+ if(st.scripts.length){const b=document.createElement('button');b.textContent='Abläufe stoppen';b.onclick=()=>cmd('Ablauf stopp');sc.appendChild(b)}else sc.textContent='Noch keine Abläufe angelegt.';
  document.getElementById('ftb').className=st.black?'red':'';
  document.getElementById('rec').className=st.recording?'red':'';
  document.getElementById('live').className=st.streaming?'red':'';
@@ -299,12 +461,20 @@ mod tests {
     #[test]
     fn remote_control_works() {
         let state = Arc::new(Mutex::new(WebState {
-            inputs: vec![WebInput { n: 1, name: "Kamera 1".into(), kind: "Kamera live".into(), program: true, preview: false, sound: true }],
+            inputs: vec![WebInput { n: 1, name: "Kamera 1".into(), kind: "Kamera live".into(), program: true, sound: true, ..Default::default() }],
             transitions: vec!["Blende".into()],
             ..Default::default()
         }));
         let (tx, rx) = std::sync::mpsc::channel();
-        let _srv = WebServer::start(18931, String::new(), state, tx);
+        let _srv = WebServer::start(18931, 18933, String::new(), state.clone(), tx);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        std::thread::spawn(move || {
+            for c in rx {
+                s2.lock().unwrap().push(c.line.clone());
+                let _ = c.reply.send(if c.line.starts_with("Quatsch") { Err("unbekannter Befehl".into()) } else { Ok(()) });
+            }
+        });
         std::thread::sleep(Duration::from_millis(300));
         let page = get(18931, "/", None);
         assert!(page.starts_with("HTTP/1.1 200") && page.contains("TakeDeck Fernsteuerung"));
@@ -312,7 +482,24 @@ mod tests {
         assert!(st.contains("\"name\":\"Kamera 1\"") && st.contains("\"program\":true"));
         let ok = get(18931, "/api/cmd?c=Sendung%202", None);
         assert!(ok.ends_with("OK"));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "Sendung 2");
+        assert_eq!(seen.lock().unwrap().as_slice(), ["Sendung 2"]);
+        assert!(get(18931, "/api/cmd?c=Quatsch", None).ends_with("Fehler: unbekannter Befehl"));
+        assert!(get(18931, "/api/state.xml", None).contains("<quelle nr=\"1\" name=\"Kamera 1\""));
+        // text control with subscription
+        let c = TcpStream::connect(("127.0.0.1", 18933)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut r = BufReader::new(c.try_clone().unwrap());
+        let mut next = || {
+            let mut l = String::new();
+            r.read_line(&mut l).unwrap();
+            l.trim().to_string()
+        };
+        assert!(next().starts_with("TAKEDECK"));
+        (&c).write_all("Schnitt\nQuatsch\nABO\n".as_bytes()).unwrap();
+        assert_eq!((next(), next(), next(), next()), ("OK".into(), "FEHLER unbekannter Befehl".into(), "OK".into(), "SIGNAL 1".into()));
+        assert!(next().starts_with("STAND aufnahme=aus"));
+        state.lock().unwrap().inputs[0].program = false;
+        assert_eq!(next(), "SIGNAL 0");
         assert!(get(18931, "/tally?n=1", None).contains("Signallicht"));
         assert!(get(18931, "/nix", None).starts_with("HTTP/1.1 404"));
     }
@@ -320,7 +507,7 @@ mod tests {
     #[test]
     fn password_is_checked() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let _srv = WebServer::start(18932, "geheim".into(), Arc::new(Mutex::new(WebState::default())), tx);
+        let _srv = WebServer::start(18932, 0, "geheim".into(), Arc::new(Mutex::new(WebState::default())), tx);
         std::thread::sleep(Duration::from_millis(300));
         assert!(get(18932, "/api/state", None).starts_with("HTTP/1.1 401"));
         // "x:geheim" in Base64

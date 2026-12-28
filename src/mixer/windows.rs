@@ -1468,7 +1468,7 @@ impl MixerApp {
                     }
                     ui.horizontal(|ui| {
                         if ui.button("+ Neuer Auslöser").clicked() {
-                            acts.push(settings::Activator { event: 0, input: id, action: 0, n: 0, target: id });
+                            acts.push(settings::Activator { event: 0, input: id, action: 0, n: 0, target: id, cmd: String::new() });
                         }
                         if ui.button("Alle Automatik-Regeln …").clicked() {
                             open_rules = true;
@@ -1673,7 +1673,7 @@ impl MixerApp {
             egui::Grid::new("keys").num_columns(2).spacing(vec2(16.0, 5.0)).striped(true).show(ui, |ui| {
                 for sc in &self.settings.shortcuts {
                     ui.label(RichText::new(settings::key_label(&sc.key)).monospace().strong());
-                    ui.label(sc.action.label());
+                    ui.label(sc.what());
                     ui.end_row();
                 }
                 ui.label(RichText::new("Strg + ,").monospace().strong());
@@ -1931,19 +1931,19 @@ impl MixerApp {
         if let Some(i) = self.capture_key {
             let key = ctx.input(|inp| {
                 inp.events.iter().find_map(|e| match e {
-                    egui::Event::Key { key, pressed: true, .. } => Some(*key),
+                    egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => Some(flow::key_name(*key, *physical_key, *modifiers)),
                     _ => None,
                 })
             });
             if let Some(k) = key {
                 if let Some(sc) = draft.shortcuts.get_mut(i) {
-                    sc.key = k.name().to_string();
+                    sc.key = k;
                 }
                 self.capture_key = None;
             }
         }
         let inputs: Vec<(u32, String)> = self.inputs.iter().map(|i| (i.id, i.name.clone())).collect();
-        let script_running = self.script.as_ref().map(|s| s.name.clone());
+        let script_running = (!self.scripts_running.is_empty()).then(|| self.scripts_running.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join(", "));
         let audio_outs: Vec<String> = self.audio.outputs.lock().unwrap().clone();
         let monitor_status: String = self.audio.monitor_status.lock().unwrap().clone();
         let ip = web::local_ip();
@@ -2095,7 +2095,7 @@ impl MixerApp {
             }
         }
         if req.stop_script {
-            self.script = None;
+            self.scripts_running.clear();
         }
         if req.install_ndi {
             self.start_ndi_install();

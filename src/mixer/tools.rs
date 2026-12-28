@@ -208,7 +208,7 @@ impl MixerApp {
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (k, sc) in list.iter().enumerate() {
-                        let b = egui::Button::new(RichText::new(format!("{}\n{}", sc.action.label(), sc.key)).size(12.0))
+                        let b = egui::Button::new(RichText::new(format!("{}\n{}", sc.what(), settings::key_label(&sc.key))).size(12.0))
                             .min_size(vec2(150.0, 46.0))
                             .corner_radius(8)
                             .fill(Color32::from_rgb(44, 52, 66));
@@ -244,7 +244,7 @@ impl MixerApp {
         });
         if let Some(k) = run {
             if let Some(sc) = list.get(k) {
-                self.run_short(sc.action);
+                self.run_action(sc.action, &sc.cmd);
             }
         }
         if let Some(k) = run_script {

@@ -14,12 +14,14 @@ mod convwin;
 mod datawin;
 mod socialwin;
 mod overlaywin;
+mod flow;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::audio;
+use crate::warp;
 use crate::web;
 use crate::media::{self, AudioFeed, Encoder, Feed, Stinger};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -71,19 +73,49 @@ enum TransKind {
     SlideUp,
     Box,
     Stinger,
+    WipeLeft,
+    WipeUp,
+    WipeSlant,
+    SlideRight,
+    SlideDown,
+    Cover,
+    Fly,
+    FlyTurn,
+    CrossZoom,
+    Cube,
+    CubeBack,
+    CubeZoom,
+    Circle,
+    Blinds,
+    Merge,
 }
 
 impl TransKind {
-    const ALL: [TransKind; 10] = [
+    const ALL: [TransKind; 25] = [
         TransKind::Fade,
         TransKind::Dip,
         TransKind::Zoom,
+        TransKind::CrossZoom,
+        TransKind::Merge,
         TransKind::Wipe,
+        TransKind::WipeLeft,
         TransKind::WipeDown,
+        TransKind::WipeUp,
+        TransKind::WipeSlant,
         TransKind::Slide,
+        TransKind::SlideRight,
         TransKind::SlideUp,
+        TransKind::SlideDown,
+        TransKind::Cover,
+        TransKind::Fly,
+        TransKind::FlyTurn,
+        TransKind::Cube,
+        TransKind::CubeBack,
+        TransKind::CubeZoom,
+        TransKind::Circle,
         TransKind::Doors,
         TransKind::Box,
+        TransKind::Blinds,
         TransKind::Stinger,
     ];
     fn name(self) -> &'static str {
@@ -98,6 +130,21 @@ impl TransKind {
             TransKind::SlideUp => "Schieben ↑",
             TransKind::Box => "Rahmen",
             TransKind::Stinger => "Stinger-Video",
+            TransKind::WipeLeft => "Wischen ←",
+            TransKind::WipeUp => "Wischen ↑",
+            TransKind::WipeSlant => "Wischen schräg",
+            TransKind::SlideRight => "Schieben →",
+            TransKind::SlideDown => "Schieben ↓",
+            TransKind::Cover => "Überdecken",
+            TransKind::Fly => "Einfliegen",
+            TransKind::FlyTurn => "Einfliegen mit Drehung",
+            TransKind::CrossZoom => "Kreuzzoom",
+            TransKind::Cube => "Würfel",
+            TransKind::CubeBack => "Würfel rückwärts",
+            TransKind::CubeZoom => "Würfel mit Zoom",
+            TransKind::Circle => "Kreis",
+            TransKind::Blinds => "Jalousie",
+            TransKind::Merge => "Verwandeln (Ebenen wandern)",
         }
     }
 }
@@ -231,13 +278,6 @@ struct Confirm {
     act: ConfirmAct,
 }
 
-struct ScriptRun {
-    name: String,
-    lines: Vec<String>,
-    pc: usize,
-    wait_until: f64,
-}
-
 struct PlayRun {
     idx: usize,
     start: f64,
@@ -331,7 +371,14 @@ pub struct MixerApp {
     pl_manual: bool,
     pl_pick: Option<usize>,
     pl_avail: Option<u32>,
-    script: Option<ScriptRun>,
+    scripts_running: Vec<flow::ScriptRun>,
+    /// Asked to stop: name of the Ablauf ("" = all).
+    script_stop: Option<String>,
+    vars: HashMap<String, String>,
+    /// Slow changes: source, field, from, to, start, seconds.
+    look_moves: Vec<(u32, usize, f32, f32, f64, f64)>,
+    prev_overlays: [Option<u32>; 8],
+    started: bool,
     fullscreen_on: [bool; 2],
     want_minimize: bool,
     show_add: bool,
@@ -418,8 +465,8 @@ pub struct MixerApp {
     // remote control in the browser
     web: Option<web::WebServer>,
     web_state: std::sync::Arc<std::sync::Mutex<web::WebState>>,
-    web_tx: Sender<String>,
-    web_rx: Receiver<String>,
+    web_tx: Sender<web::Cmd>,
+    web_rx: Receiver<web::Cmd>,
     // network outputs (SRT)
     net_outs: Vec<Option<NetOut>>,
     /// Pictures the running recordings 1/2 take (kept even if the output size changes meanwhile).
@@ -617,7 +664,12 @@ impl MixerApp {
             playlist_loop: true,
             playlist_slot: 0,
             play: None,
-            script: None,
+            scripts_running: Vec::new(),
+            script_stop: None,
+            vars: HashMap::new(),
+            look_moves: Vec::new(),
+            prev_overlays: [None; 8],
+            started: false,
             fullscreen_on: [false; 2],
             want_minimize: false,
             show_add: false,
@@ -1187,11 +1239,11 @@ impl MixerApp {
     /// Browser remote control: start/stop the server, publish the state, run its commands.
     fn sync_web(&mut self) {
         let want = (self.settings.web_enabled || self.settings.tally_hw >= 1) && !self.still();
-        let fits = self.web.as_ref().is_some_and(|w| w.port == self.settings.web_port && w.password == self.settings.web_password);
+        let fits = self.web.as_ref().is_some_and(|w| w.port == self.settings.web_port && w.line_port == self.settings.line_port && w.password == self.settings.web_password);
         if !want {
             self.web = None;
         } else if !fits {
-            self.web = Some(web::WebServer::start(self.settings.web_port, self.settings.web_password.clone(), self.web_state.clone(), self.web_tx.clone()));
+            self.web = Some(web::WebServer::start(self.settings.web_port, self.settings.line_port, self.settings.web_password.clone(), self.web_state.clone(), self.web_tx.clone()));
         }
         if self.web.is_none() {
             return;
@@ -1210,6 +1262,10 @@ impl MixerApp {
                     program: on_air.contains(&i.id),
                     preview: self.preview == Some(i.id),
                     sound: i.audio_on || i.audio_auto,
+                    volume: (i.volume * 100.0).round(),
+                    paused: i.paused,
+                    position: if i.duration.is_some() { i.position(self.now) } else { 0.0 },
+                    duration: i.duration.unwrap_or(0.0),
                 })
                 .collect(),
             recording: self.recording.is_some(),
@@ -1217,12 +1273,18 @@ impl MixerApp {
             black: self.ftb_on,
             overlays: std::array::from_fn(|k| num(self.overlays[k].id)),
             transitions: self.slots.iter().map(|s| s.kind.name().to_string()).collect(),
+            scripts: self.settings.scripts.iter().map(|s| s.name.clone()).collect(),
+            master: (self.master_volume * 100.0).round(),
+            variables: self.vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         };
         *self.web_state.lock().unwrap() = st;
         while let Ok(c) = self.web_rx.try_recv() {
-            if let Err(e) = self.exec_line(c.trim()) {
+            let line = self.fill_in(c.line.trim());
+            let res = self.exec_line(&line).map(|_| ());
+            if let Err(e) = &res {
                 self.say(format!("Fernsteuerung: {e}"));
             }
+            let _ = c.reply.send(res);
         }
     }
 
@@ -1571,9 +1633,9 @@ impl MixerApp {
                 continue;
             }
             if pressed {
-                let acts: Vec<ShortAction> = self.settings.midi_map.iter().filter(|e| e.key == m.key).map(|e| e.action).collect();
+                let acts: Vec<settings::MidiMap> = self.settings.midi_map.iter().filter(|e| e.key == m.key).cloned().collect();
                 for a in acts {
-                    self.run_short(a);
+                    self.run_action(a.action, &a.cmd);
                 }
             }
         }
@@ -2150,12 +2212,18 @@ impl MixerApp {
         let ui = settings::UI_RATES.get(self.settings.ui_rate).map_or(0.0, |r| r.1) as f64;
         let rate = if ui > 0.0 && self.off_jobs.is_empty() { ui } else { fps * (50.0 / fps).ceil().max(1.0) };
         let step = std::time::Duration::from_secs_f64(1.0 / rate);
-        let now = std::time::Instant::now();
-        let due = self.next_tick.unwrap_or(now);
-        if due > now {
-            std::thread::sleep((due - now).min(step));
+        let mut real = std::time::Instant::now();
+        let due = self.next_tick.unwrap_or(real);
+        if due > real {
+            std::thread::sleep((due - real).min(step));
+            real = std::time::Instant::now();
         }
-        self.next_tick = Some(if now > due + step { now + step } else { due + step });
+        // The program lives in exact steps, not in the moment the computer got round to drawing:
+        // movements and videos stay even. After a short hold-up the missed steps are made up for,
+        // after a long one counting starts anew.
+        let due = if real > due + std::time::Duration::from_millis(250) || due > real + step { real } else { due };
+        self.now = due.duration_since(self.clock).as_secs_f64();
+        self.next_tick = Some(due + step);
     }
 
     fn out_states(&self) -> Vec<String> {
@@ -2983,7 +3051,13 @@ impl MixerApp {
         if self.auto.is_some() {
             return;
         }
-        let s = self.slots[slot.min(3)];
+        self.start_trans(self.slots[slot.min(3)]);
+    }
+
+    fn start_trans(&mut self, s: Slot) {
+        if self.auto.is_some() {
+            return;
+        }
         let mut dur = (s.ms as f64 / 1000.0).max(0.05);
         // sources set to start playing with the transition start right away
         if let Some(n) = self.preview {
@@ -3185,6 +3259,13 @@ impl MixerApp {
         self.capture_key = None;
     }
 
+    fn run_action(&mut self, a: ShortAction, cmd: &str) {
+        match a {
+            ShortAction::Command => self.run_commands(cmd),
+            a => self.run_short(a),
+        }
+    }
+
     fn run_short(&mut self, a: ShortAction) {
         match a {
             ShortAction::Transition(n) => self.start_transition(n as usize),
@@ -3214,6 +3295,7 @@ impl MixerApp {
                     self.preview = Some(i.id);
                 }
             }
+            ShortAction::Command => {}
             ShortAction::Script(n) => {
                 if let Some(sc) = self.settings.scripts.get(n as usize).cloned() {
                     self.start_script(&sc.name, &sc.text);
@@ -3224,73 +3306,58 @@ impl MixerApp {
 
     // ---------------------------------------------------------------- Abläufe
 
-    fn start_script(&mut self, name: &str, text: &str) {
-        let lines: Vec<String> = text.lines().map(|l| l.trim().to_string()).collect();
-        self.script = Some(ScriptRun { name: if name.is_empty() { "Ablauf".into() } else { name.into() }, lines, pc: 0, wait_until: 0.0 });
-    }
-
-    fn step_script(&mut self) {
-        for _ in 0..200 {
-            let Some(run) = &mut self.script else { return };
-            if self.now < run.wait_until {
-                return;
-            }
-            if run.pc >= run.lines.len() {
-                let n = run.name.clone();
-                self.script = None;
-                self.say(format!("Ablauf „{n}“ fertig"));
-                return;
-            }
-            let line = run.lines[run.pc].clone();
-            let nr = run.pc + 1;
-            run.pc += 1;
-            match self.exec_line(&line) {
-                Ok(Some(wait)) => {
-                    if let Some(r) = &mut self.script {
-                        r.wait_until = self.now + wait;
-                    }
-                    return;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    self.script = None;
-                    self.say(format!("Ablauf gestoppt, Zeile {nr}: {e}"));
-                    return;
-                }
-            }
-        }
-    }
-
     /// Runs one line of an Ablauf; returns how long to wait afterwards.
     fn exec_line(&mut self, line: &str) -> Result<Option<f64>, String> {
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             return Ok(None);
         }
-        let low = line.to_lowercase();
-        let w: Vec<&str> = low.split_whitespace().collect();
+        let low: Vec<String> = flow::words(line).into_iter().map(|w| w.0.to_lowercase()).collect();
+        let w: Vec<&str> = low.iter().map(|s| s.as_str()).collect();
+        if w.is_empty() {
+            return Ok(None);
+        }
         let num = |i: usize| -> Result<usize, String> {
             w.get(i).and_then(|s| s.parse::<usize>().ok()).ok_or_else(|| format!("Zahl fehlt in „{line}“"))
         };
-        let input_at = |s: &Self, n: usize| -> Result<u32, String> {
-            s.inputs.get(n.wrapping_sub(1)).map(|i| i.id).ok_or_else(|| format!("Quelle {n} gibt es nicht"))
-        };
+        let input_at = |s: &Self, k: usize| s.input_by(w.get(k).copied());
         match w[0] {
             "schnitt" => {
                 self.finish_auto(true);
                 self.cut();
             }
             "übergang" | "uebergang" => {
-                let n = num(1)?.clamp(1, 4) - 1;
                 self.finish_auto(true);
-                self.start_transition(n);
-                return Ok(Some(self.slots[n].ms as f64 / 1000.0));
+                if let Ok(n) = num(1) {
+                    self.start_transition(n.clamp(1, 4) - 1);
+                } else {
+                    // übergang ART [MS]
+                    let art = w.get(1).copied().ok_or("Nummer (1–4) oder Art des Übergangs fehlt")?;
+                    let kind = TransKind::ALL
+                        .into_iter()
+                        .find(|k| k.name().to_lowercase() == art)
+                        .or_else(|| TransKind::ALL.into_iter().find(|k| k.name().to_lowercase().starts_with(art)))
+                        .ok_or_else(|| format!("Übergang „{art}“ gibt es nicht. Möglich: {}", TransKind::ALL.map(|k| k.name()).join(", ")))?;
+                    let ms = num(2).unwrap_or(800).clamp(50, 10_000) as u32;
+                    self.start_trans(Slot { kind, ms, stinger: 0 });
+                }
+                return Ok(Some(self.auto.as_ref().map_or(0.0, |a| a.dur)));
             }
             "vorschau" => {
-                let id = input_at(self, num(1)?)?;
+                let step = match w.get(1).copied() {
+                    Some("weiter") => 1,
+                    Some("zurück" | "zurueck") => -1,
+                    _ => 0,
+                };
+                let id = if step != 0 && !self.inputs.is_empty() {
+                    let at = self.preview.and_then(|p| self.inputs.iter().position(|i| i.id == p)).map_or(-1, |p| p as i64);
+                    self.inputs[(at + step).rem_euclid(self.inputs.len() as i64) as usize].id
+                } else {
+                    input_at(self, 1)?
+                };
                 self.preview = Some(id);
             }
             "sendung" => {
-                let id = input_at(self, num(1)?)?;
+                let id = input_at(self, 1)?;
                 self.finish_auto(true);
                 self.apply(Action::CutTo(id));
             }
@@ -3300,13 +3367,27 @@ impl MixerApp {
                 if w.get(2) == Some(&"aus") {
                     self.set_overlay(n, None);
                 } else {
-                    let id = input_at(self, num(2)?)?;
+                    let id = input_at(self, 2)?;
                     self.set_overlay(n, Some(id));
                 }
             }
-            "schwarzblende" => self.ftb_on = !self.ftb_on,
-            "aufnahme" => self.toggle_record(),
-            "stream" | "livestream" => self.toggle_stream(),
+            "schwarzblende" => {
+                self.ftb_on = match w.get(1).copied() {
+                    Some("an") => true,
+                    Some("aus") => false,
+                    _ => !self.ftb_on,
+                }
+            }
+            "aufnahme" => match w.get(1).copied() {
+                Some("an" | "start") if self.rec_enc.is_some() || self.rec_enc2.is_some() => {}
+                Some("aus" | "stopp") => self.stop_record(),
+                _ => self.toggle_record(),
+            },
+            "stream" | "livestream" => match w.get(1).copied() {
+                Some("an" | "start") if self.stream != StreamState::Off => {}
+                Some("aus" | "stopp") => self.stop_stream(),
+                _ => self.toggle_stream(),
+            },
             "mehrfach" | "mehrfachaufnahme" => self.toggle_single(),
             "daten" | "datenquelle" => {
                 let k = num(1)?.max(1) - 1;
@@ -3333,28 +3414,28 @@ impl MixerApp {
             "wiederholung" => self.replay_cmd(&w[1..])?,
             "mischung" => {
                 // mischung N schnitt | blende [ms] | vorschau Q | sendung Q
-                let id = input_at(self, num(1)?)?;
+                let id = input_at(self, 1)?;
                 match w.get(2).copied() {
                     Some("schnitt") => self.mix_take(id, 0.0),
                     Some("blende") => self.mix_take(id, num(3).unwrap_or(800) as f32 / 1000.0),
                     Some("vorschau") => {
-                        let src = input_at(self, num(3)?)?;
+                        let src = input_at(self, 3)?;
                         self.mix_set(id, Some(src), None);
                     }
                     Some("sendung") => {
-                        let src = input_at(self, num(3)?)?;
+                        let src = input_at(self, 3)?;
                         self.mix_set(id, None, Some(src));
                     }
                     _ => return Err(format!("„{line}“: schnitt, blende, vorschau N oder sendung N")),
                 }
             }
             "liste" | "name" => {
-                let id = input_at(self, num(1)?)?;
+                let id = input_at(self, 1)?;
                 let d = if matches!(w.get(2).copied(), Some("zurück" | "zurueck" | "voriger" | "vorige")) { -1 } else { 1 };
                 self.step_list(id, d);
             }
             "kamera" | "ptz" => {
-                let id = input_at(self, num(1)?)?;
+                let id = input_at(self, 1)?;
                 let addr = self.get(Some(id)).map(|i| i.ptz.clone()).unwrap_or_default();
                 let p = num(3).unwrap_or(1).clamp(1, 16) as u8 - 1;
                 match w.get(2).copied().unwrap_or("") {
@@ -3365,7 +3446,7 @@ impl MixerApp {
                 }
             }
             "video" => {
-                let id = input_at(self, num(1)?)?;
+                let id = input_at(self, 1)?;
                 match w.get(2).copied().unwrap_or("") {
                     "play" | "abspielen" | "start" => self.video_play(id),
                     "pause" | "anhalten" | "stopp" => self.video_pause(id),
@@ -3379,7 +3460,7 @@ impl MixerApp {
                 }
             }
             "countdown" => {
-                let id = input_at(self, num(1)?)?;
+                let id = input_at(self, 1)?;
                 match w.get(2).copied().unwrap_or("start") {
                     "start" => self.timer(id, 0),
                     "stopp" | "stop" | "pause" => self.timer(id, 1),
@@ -3388,7 +3469,7 @@ impl MixerApp {
                 }
             }
             "lautstärke" | "lautstaerke" => {
-                let id = input_at(self, num(1)?)?;
+                let id = input_at(self, 1)?;
                 let v = num(2)?.min(100) as f32 / 100.0;
                 if let Some(i) = self.inputs.iter_mut().find(|i| i.id == id) {
                     i.volume = v;
@@ -3396,7 +3477,7 @@ impl MixerApp {
             }
             "summe" => self.master_volume = num(1)?.min(100) as f32 / 100.0,
             "ton" => {
-                let id = input_at(self, num(1)?)?;
+                let id = input_at(self, 1)?;
                 let on = !matches!(w.get(2).copied(), Some("aus"));
                 if let Some(i) = self.inputs.iter_mut().find(|i| i.id == id) {
                     i.audio_auto = matches!(w.get(2).copied(), Some("auto"));
@@ -3404,9 +3485,9 @@ impl MixerApp {
                 }
             }
             "text" => {
-                let id = input_at(self, num(1)?)?;
+                let id = input_at(self, 1)?;
                 // keep upper/lower case of the original line
-                let rest: String = line.split_whitespace().skip(2).collect::<Vec<_>>().join(" ");
+                let rest: String = flow::words(line).get(1).map_or("", |x| &line[x.1..]).trim().to_string();
                 if let Some(i) = self.inputs.iter_mut().find(|i| i.id == id) {
                     match &mut i.kind {
                         SourceKind::Title { text, .. } | SourceKind::Ticker { text, .. } | SourceKind::Countdown { text, .. } => *text = rest,
@@ -3416,7 +3497,7 @@ impl MixerApp {
                     }
                 }
             }
-            other => return Err(format!("unbekannter Befehl „{other}“")),
+            other => return self.exec_more(line, &w).unwrap_or_else(|| Err(format!("unbekannter Befehl „{other}“"))),
         }
         Ok(None)
     }
@@ -3466,6 +3547,7 @@ impl MixerApp {
                     }
                 }
                 11 => self.stop_stream(),
+                12 => self.run_commands(&a.cmd),
                 _ => {}
             }
         }
@@ -3502,12 +3584,34 @@ impl MixerApp {
         if rec && !self.prev_rec {
             self.fire(3, 0);
         }
+        if !rec && self.prev_rec {
+            self.fire(6, 0);
+        }
         self.prev_rec = rec;
         let live = matches!(self.stream, StreamState::Live(_));
         if live && !self.prev_live {
             self.fire(4, 0);
         }
+        if !live && self.prev_live {
+            self.fire(7, 0);
+        }
         self.prev_live = live;
+        let now: [Option<u32>; 8] = std::array::from_fn(|k| self.overlays[k].id);
+        if now != self.prev_overlays {
+            let old = std::mem::replace(&mut self.prev_overlays, now);
+            for (o, n) in old.into_iter().zip(now).filter(|(o, n)| o != n) {
+                if let Some(o) = o {
+                    self.fire(9, o);
+                }
+                if let Some(n) = n {
+                    self.fire(8, n);
+                }
+            }
+        }
+        if !self.started {
+            self.started = true;
+            self.fire(10, 0);
+        }
     }
 
     // ---------------------------------------------------------------- Ablaufliste
@@ -3739,6 +3843,105 @@ impl MixerApp {
                 draw(&pb, rect, ib, 1.0);
                 p.line_segment([pos2(rect.left(), r.bottom()), pos2(rect.right(), r.bottom())], Stroke::new(2.0_f32, Color32::from_white_alpha(140)));
             }
+            TransKind::WipeLeft | TransKind::WipeUp => {
+                draw(&p, rect, ia, 1.0);
+                let r = if kind == TransKind::WipeLeft {
+                    Rect::from_min_max(pos2(rect.right() - w * x, rect.top()), rect.max)
+                } else {
+                    Rect::from_min_max(pos2(rect.left(), rect.bottom() - h * x), rect.max)
+                };
+                let pb = p.with_clip_rect(r.intersect(p.clip_rect()));
+                pb.rect_filled(r, 0.0, Color32::BLACK);
+                draw(&pb, rect, ib, 1.0);
+                let edge = if kind == TransKind::WipeLeft { [r.left_top(), r.left_bottom()] } else { [r.left_top(), r.right_top()] };
+                p.line_segment(edge, Stroke::new(2.0_f32, Color32::from_white_alpha(140)));
+            }
+            TransKind::WipeSlant | TransKind::Circle => {
+                draw(&p, rect, ia, 1.0);
+                let outline = if kind == TransKind::Circle {
+                    warp::circle(rect.center(), (w * w + h * h).sqrt() / 2.0 * x.max(0.001))
+                } else {
+                    let e = rect.left() - h * 0.5 + (w + h * 0.5) * x;
+                    vec![pos2(rect.left() - h, rect.top()), pos2(e + h * 0.5, rect.top()), pos2(e, rect.bottom()), pos2(rect.left() - h, rect.bottom())]
+                };
+                let start = warp::mark(&p);
+                p.rect_filled(rect, 0.0, Color32::BLACK);
+                draw(&p, rect, ib, 1.0);
+                warp::warp(&p, start, Some(&outline), 0.0, p.clip_rect(), &|q| q);
+            }
+            TransKind::SlideRight | TransKind::SlideDown => {
+                let (ra, rb) = if kind == TransKind::SlideRight {
+                    (rect.translate(vec2(w * x, 0.0)), rect.translate(vec2(-w * (1.0 - x), 0.0)))
+                } else {
+                    (rect.translate(vec2(0.0, h * x)), rect.translate(vec2(0.0, -h * (1.0 - x))))
+                };
+                p.rect_filled(rb, 0.0, Color32::BLACK);
+                draw(&p, ra, ia, 1.0);
+                draw(&p, rb, ib, 1.0);
+            }
+            TransKind::Cover => {
+                draw(&p, rect, ia, 1.0);
+                let rb = rect.translate(vec2(w * (1.0 - x), 0.0));
+                p.rect_filled(rb, 0.0, Color32::BLACK);
+                draw(&p, rb, ib, 1.0);
+            }
+            TransKind::Fly | TransKind::FlyTurn => {
+                draw(&p, rect, ia, 1.0);
+                if x > 0.001 {
+                    // comes small from the upper right corner and settles over the old picture
+                    let c = rect.center() + vec2(w * 0.55, -h * 0.55) * (1.0 - x);
+                    let r = Rect::from_center_size(c, vec2(w, h) * x);
+                    let start = warp::mark(&p);
+                    p.rect_filled(r, 0.0, Color32::BLACK);
+                    draw(&p.with_clip_rect(r), r, ib, 1.0);
+                    if kind == TransKind::FlyTurn {
+                        let (sn, cs) = ((1.0 - x) * -std::f32::consts::TAU).sin_cos();
+                        warp::warp(&p, start, None, 0.0, p.clip_rect(), &|q| {
+                            let d = q - c;
+                            c + vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs)
+                        });
+                    }
+                }
+            }
+            TransKind::CrossZoom => {
+                // into the old picture, out of the new one
+                let k = (x - 0.5) * 2.0;
+                let grow = |z: f32| Rect::from_center_size(rect.center(), vec2(w, h) * z);
+                draw(&p, grow(1.0 + x * 2.5), ia, 1.0);
+                draw(&p, grow(3.5 - x * 2.5), ib, ((k + 0.4) / 0.8).clamp(0.0, 1.0));
+            }
+            TransKind::Cube | TransKind::CubeBack | TransKind::CubeZoom => {
+                p.rect_filled(rect, 0.0, Color32::BLACK);
+                let back = kind == TransKind::CubeBack;
+                let size = if kind == TransKind::CubeZoom { 1.0 - 0.45 * (x * std::f32::consts::PI).sin() } else { 1.0 };
+                let dir = if back { -1.0 } else { 1.0 };
+                let mut sides = [(ia, x * dir), (ib, (x - 1.0) * dir)];
+                // the side turned further away first
+                if x < 0.5 {
+                    sides.swap(0, 1);
+                }
+                for (i, turn) in sides {
+                    if turn.abs() > 0.97 {
+                        continue;
+                    }
+                    let start = warp::mark(&p);
+                    p.rect_filled(rect, 0.0, Color32::BLACK);
+                    draw(&p, rect, i, 1.0);
+                    p.rect_filled(rect, 0.0, Color32::BLACK.gamma_multiply(turn.abs() * 0.55));
+                    warp::warp(&p, start, Some(&warp::corners(rect)), w / 16.0, p.clip_rect(), &warp::cube_side(rect, turn, size));
+                }
+            }
+            TransKind::Blinds => {
+                draw(&p, rect, ia, 1.0);
+                for k in 0..10 {
+                    let top = rect.top() + h * k as f32 / 10.0;
+                    let r = Rect::from_min_size(pos2(rect.left(), top), vec2(w, h / 10.0 * x));
+                    let pb = p.with_clip_rect(r.intersect(p.clip_rect()));
+                    pb.rect_filled(r, 0.0, Color32::BLACK);
+                    draw(&pb, rect, ib, 1.0);
+                }
+            }
+            TransKind::Merge => self.draw_merge(&p, rect, a, b, x),
             TransKind::SlideUp => {
                 let ra = rect.translate(vec2(0.0, -h * x));
                 let rb = rect.translate(vec2(0.0, h * (1.0 - x)));
@@ -3746,6 +3949,56 @@ impl MixerApp {
                 draw(&p, ra, ia, 1.0);
                 draw(&p, rb, ib, 1.0);
             }
+        }
+    }
+
+    /// Sources seen in both pictures wander from their old place to the new one.
+    fn draw_merge(&self, p: &Painter, rect: Rect, a: Option<u32>, b: Option<u32>, x: f32) {
+        let full = [0.0, 0.0, 1.0, 1.0];
+        // which sources a picture is made of, from back to front
+        let parts = |id: Option<u32>| -> Vec<(u32, [f32; 4])> {
+            let Some(i) = self.get(id) else { return Vec::new() };
+            let mut v = match &i.kind {
+                SourceKind::Combo { layers } => layers.iter().map(|l| (l.input, [l.x, l.y, l.w, l.h])).collect(),
+                _ => vec![(i.id, full)],
+            };
+            v.extend(i.layers.iter().map(|l| (l.input, [l.x, l.y, l.w, l.h])));
+            v
+        };
+        let (pa, pb) = (parts(a), parts(b));
+        if !pa.iter().any(|(i, _)| pb.iter().any(|(k, _)| k == i)) {
+            // nothing in common: an ordinary fade
+            return self.draw_mix(p, rect, a, b, TransKind::Fade, x, false);
+        }
+        let own = |id: u32, box_: [f32; 4], al: f32| {
+            let Some(i) = self.get(Some(id)) else { return };
+            let r = Rect::from_min_size(rect.min + vec2(box_[0] * rect.width(), box_[1] * rect.height()), vec2(box_[2] * rect.width(), box_[3] * rect.height()));
+            // the main source with further sources on top: those are drawn on their own here
+            if i.layers.is_empty() || !(Some(id) == a || Some(id) == b) {
+                draw_input(p, r, i, al, self.now, &self.inputs);
+            } else {
+                let mut plain = i.clone();
+                plain.layers.clear();
+                draw_input(p, r, &plain, al, self.now, &self.inputs);
+            }
+        };
+        let mut rest = pb.clone();
+        let mut list: Vec<(u32, [f32; 4], f32)> = Vec::new();
+        for (id, f) in &pa {
+            match rest.iter().position(|(k, _)| k == id) {
+                Some(k) => {
+                    let to = rest[k].1;
+                    list.push((*id, std::array::from_fn(|n| f[n] + (to[n] - f[n]) * x), 1.0));
+                    rest[k].0 = u32::MAX;
+                }
+                None => list.push((*id, *f, 1.0 - x)),
+            }
+        }
+        list.extend(rest.iter().filter(|r| r.0 != u32::MAX).map(|r| (r.0, r.1, x)));
+        // the larger ones lie behind
+        list.sort_by(|l, r| (r.1[2] * r.1[3]).total_cmp(&(l.1[2] * l.1[3])));
+        for (id, f, al) in list {
+            own(id, f, al);
         }
     }
 
@@ -4013,7 +4266,6 @@ impl MixerApp {
     // ---------------------------------------------------------------- per frame
 
     fn tick(&mut self, ctx: &egui::Context) {
-        self.now = self.clock.elapsed().as_secs_f64();
         let dt = ctx.input(|i| i.unstable_dt).clamp(0.0005, 0.25);
         self.dt = self.dt * 0.95 + dt * 0.05;
 
@@ -4060,6 +4312,7 @@ impl MixerApp {
         }
 
         self.step_script();
+        self.step_moves();
         self.step_playlist();
         self.count_stats();
         self.tick_data();
@@ -4157,19 +4410,22 @@ impl MixerApp {
         // keyboard
         let blocked = self.draft.is_some() || self.confirm.is_some() || ctx.wants_keyboard_input();
         if !blocked {
-            let open_settings = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Comma));
-            if open_settings {
-                self.open_settings(self.page);
-            } else {
-                let pressed: Vec<ShortAction> = ctx.input(|i| {
-                    self.settings
-                        .shortcuts
-                        .iter()
-                        .filter_map(|sc| Key::from_name(&sc.key).filter(|k| i.key_pressed(*k)).map(|_| sc.action))
-                        .collect()
-                });
-                for a in pressed {
-                    self.run_short(a);
+            let keys: Vec<String> = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } => Some(flow::key_name(*key, *physical_key, *modifiers)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            for k in keys {
+                let acts: Vec<settings::Shortcut> = self.settings.shortcuts.iter().filter(|s| s.key == k).cloned().collect();
+                if acts.is_empty() && k == format!("Strg+{}", Key::Comma.name()) {
+                    self.open_settings(self.page);
+                }
+                for a in acts {
+                    self.run_action(a.action, &a.cmd);
                 }
             }
         }
@@ -4747,3 +5003,4 @@ fn save_color_image(img: &egui::ColorImage, crop: Option<(Rect, f32)>, size: Opt
     }
     out.save(path).map_err(|e| e.to_string())
 }
+

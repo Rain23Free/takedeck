@@ -764,7 +764,7 @@ pub fn turn_shapes(p: &Painter, start: usize, c: egui::Pos2, degrees: f32, flip_
         return;
     }
     let (sn, cs) = rad.sin_cos();
-    let map = move |q: egui::Pos2| -> egui::Pos2 {
+    crate::warp::warp(p, start, None, 0.0, bound, &move |q| {
         let mut d = q - c;
         if flip_h {
             d.x = -d.x;
@@ -773,43 +773,6 @@ pub fn turn_shapes(p: &Painter, start: usize, c: egui::Pos2, degrees: f32, flip_
             d.y = -d.y;
         }
         c + vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs)
-    };
-    let ctx = p.ctx();
-    let ppp = ctx.pixels_per_point();
-    let opts = ctx.tessellation_options(|o| *o);
-    let (tex, discs) = ctx.fonts(|f| (f.font_image_size(), f.texture_atlas().lock().prepared_discs()));
-    let mut tess = egui::epaint::Tessellator::new(ppp, opts, tex, discs);
-    ctx.graphics_mut(|g| {
-        let list = g.entry(p.layer_id());
-        let end = list.next_idx().0;
-        for i in start..end {
-            list.mutate_shape(egui::layers::ShapeIdx(i), |cs: &mut egui::epaint::ClippedShape| {
-                let mut parts = Vec::new();
-                let mut todo = vec![std::mem::replace(&mut cs.shape, Shape::Noop)];
-                while let Some(s) = todo.pop() {
-                    match s {
-                        Shape::Vec(v) => todo.extend(v),
-                        Shape::Noop | Shape::Callback(_) => {}
-                        s => parts.push(s),
-                    }
-                }
-                let meshes: Vec<Shape> = parts
-                    .into_iter()
-                    .map(|s| {
-                        let mut m = Mesh::default();
-                        tess.tessellate_shape(s, &mut m);
-                        for v in &mut m.vertices {
-                            v.pos = map(v.pos);
-                        }
-                        Shape::mesh(m)
-                    })
-                    .collect();
-                cs.shape = Shape::Vec(meshes);
-                let r = cs.clip_rect;
-                let pts = [map(r.left_top()), map(r.right_top()), map(r.left_bottom()), map(r.right_bottom())];
-                cs.clip_rect = Rect::from_points(&pts).intersect(bound);
-            });
-        }
     });
 }
 
