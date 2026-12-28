@@ -17,6 +17,10 @@ mod settings;
 mod social;
 mod sources;
 mod streamcfg;
+mod browser;
+mod loudness;
+mod vcam;
+mod files;
 mod warp;
 mod web;
 

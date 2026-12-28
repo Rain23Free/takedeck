@@ -1006,6 +1006,10 @@ pub struct Settings {
     pub audio_out: [usize; 3],
     // Web-Controller
     pub web_enabled: bool,
+    /// Virtual camera: on, what it shows (0 broadcast, 1 preview, 2/3 multiview), 1080 lines.
+    pub vcam_on: bool,
+    pub vcam_source: usize,
+    pub vcam_hd: bool,
     pub web_port: u16,
     /// Port for the simple text control (0 = off).
     pub line_port: u16,
@@ -1136,6 +1140,9 @@ impl Default for Settings {
             masks_v2: true,
             audio_out: [0, 0, 0],
             web_enabled: false,
+            vcam_on: false,
+            vcam_source: 0,
+            vcam_hd: true,
             web_port: 8088,
             line_port: 8089,
             web_password: String::new(),
@@ -1848,8 +1855,9 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
                     ui.horizontal(|ui| {
                         let shown = if sc.path.is_empty() { "(kein Video)".to_string() } else { sc.path.clone() };
                         ui.add_sized([230.0, 18.0], egui::Label::new(RichText::new(shown).small()).truncate());
-                        if ui.button("Wählen …").on_hover_text("Kurzes Video, am besten mit Transparenz (WebM/MOV) – läuft beim Übergang „Stinger-Video“ über den Wechsel").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().add_filter("Videos", &["webm", "mov", "mp4", "mkv", "avi", "gif"]).pick_file() {
+                        {
+                            let hit = ui.button("Wählen …").on_hover_text("Kurzes Video, am besten mit Transparenz (WebM/MOV) – läuft beim Übergang „Stinger-Video“ über den Wechsel").clicked();
+                            if let Some(p) = crate::files::file(&format!("stinger{k}"), hit, "", ("Videos", &["webm", "mov", "mp4", "mkv", "avi", "gif"])) {
                                 sc.path = p.to_string_lossy().to_string();
                             }
                         }

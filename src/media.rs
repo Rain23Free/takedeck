@@ -1253,7 +1253,7 @@ pub fn find_browser() -> Option<std::path::PathBuf> {
 }
 
 /// Takes a picture of the web page every `secs` seconds until `stop` is set.
-pub fn web_worker(id: u32, url: String, secs: f32, transparent: bool, stop: Arc<AtomicBool>, tx: Sender<(u32, Result<egui::ColorImage, String>)>) {
+pub fn web_worker(id: u32, url: String, secs: f32, transparent: bool, zoom: f32, stop: Arc<AtomicBool>, tx: Sender<(u32, Result<egui::ColorImage, String>)>) {
     std::thread::spawn(move || {
         let Some(browser) = find_browser() else {
             let _ = tx.send((id, Err("Kein Edge oder Chrome gefunden – wird für Webseiten gebraucht".into())));
@@ -1266,7 +1266,9 @@ pub fn web_worker(id: u32, url: String, secs: f32, transparent: bool, stop: Arc<
             let mut cmd = Command::new(&browser);
             #[cfg(windows)]
             cmd.creation_flags(0x0800_0000);
-            cmd.args(["--headless=new", "--disable-gpu", "--hide-scrollbars", "--mute-audio", "--no-first-run", "--window-size=1280,720", "--virtual-time-budget=2500"])
+            cmd.args(["--headless=new", "--disable-gpu", "--hide-scrollbars", "--mute-audio", "--no-first-run", "--virtual-time-budget=2500"])
+                .arg(format!("--window-size={:.0},{:.0}", 1920.0 / zoom.clamp(0.25, 5.0), 1080.0 / zoom.clamp(0.25, 5.0)))
+                .arg(format!("--force-device-scale-factor={}", zoom.clamp(0.25, 5.0)))
                 .arg(format!("--user-data-dir={}", dir.join("profil").display()))
                 .arg(format!("--screenshot={}", file.display()));
             if transparent {

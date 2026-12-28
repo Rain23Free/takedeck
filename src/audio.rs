@@ -59,6 +59,8 @@ pub struct Strip {
     pub delay_ms: u32,
     /// Balance -1 (left) .. 1 (right).
     pub pan: f32,
+    /// Channels: 0 as they are, 1 only left, 2 only right, 3 swapped, 4 both together.
+    pub channels: u8,
     /// Sound processing (equalizer, gate, compressor, noise removal …).
     pub fx: Fx,
 }
@@ -538,6 +540,7 @@ pub struct Engine {
     sinks: Arc<Mutex<Vec<Sink>>>,
     stop: Arc<AtomicBool>,
     outs: Vec<OutDev>,
+    loud: Arc<Mutex<crate::loudness::Meter>>,
     /// Status of the sound outputs ("" = fine).
     pub monitor_status: Arc<Mutex<String>>,
     /// Names of the sound outputs Windows offers.
@@ -550,13 +553,16 @@ impl Engine {
         let levels = Arc::new(Mutex::new(Levels::default()));
         let sinks: Arc<Mutex<Vec<Sink>>> = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let loud: Arc<Mutex<crate::loudness::Meter>> = Default::default();
         let outs: Vec<OutDev> = (0..=N_BUS).map(|_| OutDev { buf: new_buf(), stop: Arc::new(AtomicBool::new(true)), device: String::new(), running: false }).collect();
         {
             let (params, levels, sinks, stop) = (params.clone(), levels.clone(), sinks.clone(), stop.clone());
             let bufs: Vec<AudioBuf> = outs.iter().map(|o| o.buf.clone()).collect();
-            std::thread::spawn(move || mix_loop(params, levels, sinks, stop, bufs));
+            let loud = loud.clone();
+            std::thread::spawn(move || mix_loop(params, levels, sinks, stop, bufs, loud));
         }
         let mut e = Engine {
+            loud,
             params,
             levels,
             sinks,
@@ -584,6 +590,12 @@ impl Engine {
         *self.params.lock().unwrap() = p;
     }
 
+    pub fn loudness(&self) -> crate::loudness::Loudness {
+        self.loud.lock().unwrap().read()
+    }
+    pub fn reset_loudness(&self) {
+        *self.loud.lock().unwrap() = Default::default();
+    }
     pub fn take_levels(&self) -> Levels {
         std::mem::take(&mut *self.levels.lock().unwrap())
     }
@@ -655,7 +667,24 @@ impl Drop for Engine {
     }
 }
 
-fn mix_loop(params: Arc<Mutex<Params>>, levels: Arc<Mutex<Levels>>, sinks: Arc<Mutex<Vec<Sink>>>, stop: Arc<AtomicBool>, outs: Vec<AudioBuf>) {
+/// Chooses or swaps the channels of a stereo block.
+fn pick_channels(b: &mut [f32], how: u8) {
+    if how == 0 {
+        return;
+    }
+    for f in b.chunks_exact_mut(2) {
+        let (l, r) = (f[0], f[1]);
+        (f[0], f[1]) = match how {
+            1 => (l, l),
+            2 => (r, r),
+            3 => (r, l),
+            _ => ((l + r) * 0.5, (l + r) * 0.5),
+        };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mix_loop(params: Arc<Mutex<Params>>, levels: Arc<Mutex<Levels>>, sinks: Arc<Mutex<Vec<Sink>>>, stop: Arc<AtomicBool>, outs: Vec<AudioBuf>, loud: Arc<Mutex<crate::loudness::Meter>>) {
     let start = Instant::now();
     let mut produced: u64 = 0;
     let mut primed: HashMap<u32, bool> = HashMap::new();
@@ -750,6 +779,7 @@ fn mix_loop(params: Arc<Mutex<Params>>, levels: Arc<Mutex<Levels>>, sinks: Arc<M
                     }
                 }
             }
+            pick_channels(&mut b, s.channels);
             process(&mut b, fxs.entry(s.id).or_default(), &s.fx);
             let mut peak = 0f32;
             // balance: the far side gets quieter, the near side stays as it is
@@ -790,6 +820,7 @@ fn mix_loop(params: Arc<Mutex<Params>>, levels: Arc<Mutex<Levels>>, sinks: Arc<M
             *m *= p.master;
         }
         limit(&mut mix, &mut lim);
+        loud.lock().unwrap().feed(&mix);
         let peak = mix.iter().fold(0f32, |m, v| m.max(v.abs()));
         lv.master = peak;
         for k in 0..N_BUS {
@@ -955,7 +986,7 @@ mod tests {
     #[test]
     fn mixing_sum_single_and_mute() {
         let e = Engine::new(false, "");
-        let tone = Strip { id: 1, src: StripSrc::Tone, volume: 1.0, on_master: true, buses: 0, solo: false, delay_ms: 0, pan: 0.0, fx: Fx::default() };
+        let tone = Strip { id: 1, src: StripSrc::Tone, volume: 1.0, on_master: true, buses: 0, solo: false, delay_ms: 0, pan: 0.0, channels: 0, fx: Fx::default() };
         e.set(Params::simple(vec![tone.clone()], 1.0));
         let sum = e.add_sink(None);
         let single = e.add_sink(Some(1));
@@ -977,7 +1008,7 @@ mod tests {
     fn guest_hears_everything_but_themselves() {
         let e = Engine::new(false, "");
         let guest = new_buf();
-        let tone = Strip { id: 1, src: StripSrc::Tone, volume: 1.0, on_master: true, buses: 0, solo: false, delay_ms: 0, pan: 0.0, fx: Fx::default() };
+        let tone = Strip { id: 1, src: StripSrc::Tone, volume: 1.0, on_master: true, buses: 0, solo: false, delay_ms: 0, pan: 0.0, channels: 0, fx: Fx::default() };
         let g = Strip { id: 2, src: StripSrc::Buf(guest.clone()), ..tone.clone() };
         e.set(Params::simple(vec![tone, g], 1.0));
         let without_guest = e.add_sink_except(2);
@@ -1023,7 +1054,7 @@ mod tests {
         let e = Engine::new(false, "");
         let buf = new_buf();
         e.set(Params::simple(
-            vec![Strip { id: 7, src: StripSrc::Buf(buf.clone()), volume: 1.0, on_master: true, buses: 0, solo: false, delay_ms: 400, pan: 0.0, fx: Fx::default() }],
+            vec![Strip { id: 7, src: StripSrc::Buf(buf.clone()), volume: 1.0, on_master: true, buses: 0, solo: false, delay_ms: 400, pan: 0.0, channels: 0, fx: Fx::default() }],
             1.0,
         ));
         let sum = e.add_sink(None);
@@ -1116,7 +1147,7 @@ mod tests {
     #[test]
     fn bus_fader_and_headphones_before_fader() {
         let e = Engine::new(false, "");
-        let tone = Strip { id: 1, src: StripSrc::Tone, volume: 1.0, on_master: true, buses: 1, solo: false, delay_ms: 0, pan: 0.0, fx: Fx::default() };
+        let tone = Strip { id: 1, src: StripSrc::Tone, volume: 1.0, on_master: true, buses: 1, solo: false, delay_ms: 0, pan: 0.0, channels: 0, fx: Fx::default() };
         let mut p = Params::simple(vec![tone], 0.5);
         p.bus_gain = [0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
         p.out_fx[1].gain_db = 6.0;

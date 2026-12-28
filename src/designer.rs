@@ -309,9 +309,7 @@ pub fn designer_ui(ui: &mut egui::Ui, elems: &mut Vec<Elem>, st: &mut DesignerSt
                                 e.w = 0.2;
                                 e.h = 0.2;
                                 e.text.clear();
-                                if let Some(p) = rfd::FileDialog::new().add_filter("Bilder", &crate::sources::PICTURE_EXT).pick_file() {
-                                    e.path = p.to_string_lossy().to_string();
-                                }
+                                let _ = crate::files::file(&format!("titelbild{}", elems.len()), true, "Bild wählen", ("Bilder", &crate::sources::PICTURE_EXT));
                             }
                             _ => {}
                         }
@@ -373,6 +371,7 @@ pub fn designer_ui(ui: &mut egui::Ui, elems: &mut Vec<Elem>, st: &mut DesignerSt
                 }
             });
             ui.separator();
+            let nr = st.sel.unwrap_or(0);
             if let Some(e) = st.sel.and_then(|k| elems.get_mut(k)) {
                 egui::Grid::new("dprops").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
                     if e.kind == 0 {
@@ -401,8 +400,9 @@ pub fn designer_ui(ui: &mut egui::Ui, elems: &mut Vec<Elem>, st: &mut DesignerSt
                     }
                     if e.kind == 3 {
                         ui.label("Datei");
-                        if ui.button("Bild wählen …").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().add_filter("Bilder", &crate::sources::PICTURE_EXT).pick_file() {
+                        {
+                            let hit = ui.button("Bild wählen …").clicked();
+                            if let Some(p) = crate::files::file(&format!("titelbild{}", nr), hit, "", ("Bilder", &crate::sources::PICTURE_EXT)) {
                                 e.path = p.to_string_lossy().to_string();
                             }
                         }
@@ -453,16 +453,18 @@ pub fn designer_ui(ui: &mut egui::Ui, elems: &mut Vec<Elem>, st: &mut DesignerSt
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Als Vorlage sichern …").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("TakeDeck-Titel", &["tdtitel"]).set_file_name("Titel.tdtitel").save_file() {
+                {
+                    let hit = ui.button("Als Vorlage sichern …").clicked();
+                    if let Some(p) = crate::files::save("titel_sichern", hit, "", ("TakeDeck-Titel", &["tdtitel"]), "Titel.tdtitel") {
                         st.message = Some(match serde_json::to_string_pretty(elems).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())) {
                             Ok(_) => "Vorlage gesichert".into(),
                             Err(e) => format!("Sichern fehlgeschlagen: {e}"),
                         });
                     }
                 }
-                if ui.button("Vorlage laden …").clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("TakeDeck-Titel", &["tdtitel"]).pick_file() {
+                {
+                    let hit = ui.button("Vorlage laden …").clicked();
+                    if let Some(p) = crate::files::file("titel_laden", hit, "", ("TakeDeck-Titel", &["tdtitel"])) {
                         match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Vec<Elem>>(&s).map_err(|e| e.to_string())) {
                             Ok(v) => {
                                 *elems = v;

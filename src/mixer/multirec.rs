@@ -415,8 +415,9 @@ impl MixerApp {
                     ui.checkbox(&mut self.settings.mc.wav, "Ton jeder Spur zusätzlich als WAV");
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Speicherort ändern …").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().set_title("Ordner für die Mehrfach-Aufnahme").pick_folder() {
+                    {
+                        let hit = ui.button("Speicherort ändern …").clicked();
+                        if let Some(p) = crate::files::folder("mc_folder", hit, "Ordner für die Mehrfach-Aufnahme") {
                             self.settings.mc.folder = p.to_string_lossy().to_string();
                         }
                     }

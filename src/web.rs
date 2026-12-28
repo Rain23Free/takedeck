@@ -318,6 +318,17 @@ fn handle(mut s: TcpStream, state: &Arc<Mutex<WebState>>, cmds: &Sender<Cmd>, pw
     let _ = s.write_all(&body);
 }
 
+/// Address as a browser needs it: „example.org“ and „C:/x/seite.html“ work too.
+pub(crate) fn full_address(a: &str) -> String {
+    if a.contains("://") || a.starts_with("about:") || a.starts_with("data:") {
+        a.to_string()
+    } else if a.as_bytes().get(1) == Some(&b':') || a.starts_with('/') {
+        format!("file:///{}", a.replace('\\', "/").trim_start_matches('/'))
+    } else {
+        format!("https://{a}")
+    }
+}
+
 pub(crate) fn url_encode(s: &str) -> String {
     s.bytes()
         .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })

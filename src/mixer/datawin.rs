@@ -163,16 +163,10 @@ impl MixerApp {
                         self.data.sel = k;
                     }
                 }
+                let mut ask = false;
                 ui.menu_button("+ Neue Datenquelle", |ui| {
                     if ui.button("Datei …").clicked() {
-                        if let Some(f) = rfd::FileDialog::new()
-                            .add_filter("Tabellen und Listen", &["xlsx", "xlsm", "xls", "ods", "csv", "tsv", "txt", "json", "xml", "rss"])
-                            .pick_file()
-                        {
-                            let name = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                            self.data_sources.push(DataSource { name, path: f.to_string_lossy().to_string(), ..Default::default() });
-                            self.data.sel = self.data_sources.len() - 1;
-                        }
+                        ask = true;
                         ui.close();
                     }
                     if ui.button("Internet-Adresse").clicked() {
@@ -181,6 +175,11 @@ impl MixerApp {
                         ui.close();
                     }
                 });
+                if let Some(f) = crate::files::file("datenquelle", ask, "Datenquelle wählen", ("Tabellen und Listen", &["xlsx", "xlsm", "xls", "ods", "csv", "tsv", "txt", "json", "xml", "rss"])) {
+                    let name = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    self.data_sources.push(DataSource { name, path: f.to_string_lossy().to_string(), ..Default::default() });
+                    self.data.sel = self.data_sources.len() - 1;
+                }
             });
             self.data_fit();
             ui.separator();

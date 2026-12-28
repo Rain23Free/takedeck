@@ -73,7 +73,18 @@ pub enum SourceKind {
     /// Pictures of a folder one after another.
     Slides { folder: String, secs: f32 },
     /// A web page (scores, social media walls, graphics …), refreshed regularly.
-    Web { url: String, secs: f32, transparent: bool },
+    Web {
+        url: String,
+        /// Not live: new picture every so many seconds.
+        secs: f32,
+        transparent: bool,
+        /// Moving pictures (otherwise single pictures).
+        #[serde(default = "yes")]
+        live: bool,
+        /// Size of the page's content (1 = like a Full HD window).
+        #[serde(default = "web_zoom")]
+        zoom: f32,
+    },
     /// Several video/music files played one after another.
     List { files: Vec<String>, looping: bool },
     /// Numbered pictures of a folder played as a video (also with transparency).
@@ -130,6 +141,12 @@ pub fn is_sound_file(path: &str) -> bool {
 
 pub const PICTURE_EXT: [&str; 6] = ["png", "jpg", "jpeg", "bmp", "gif", "webp"];
 
+fn yes() -> bool {
+    true
+}
+fn web_zoom() -> f32 {
+    1.5
+}
 fn thirty() -> u32 {
     30
 }
@@ -406,6 +423,10 @@ impl SourceKind {
             SourceKind::Title { lower_third: true, .. } | SourceKind::Image { .. } | SourceKind::Ticker { .. } | SourceKind::Web { transparent: true, .. } | SourceKind::Drawing { .. } | SourceKind::Sequence { .. } | SourceKind::Design { .. }
         )
     }
+    /// Has a real picture (colour, key and LUT work on it).
+    pub fn has_picture(&self) -> bool {
+        self.is_feed() || matches!(self, SourceKind::Image { .. } | SourceKind::Slides { .. } | SourceKind::Web { .. } | SourceKind::Net { .. } | SourceKind::Guest { .. } | SourceKind::Delay { .. } | SourceKind::Replay { .. })
+    }
     /// Pictures that come from ffmpeg (players, devices).
     pub fn is_feed(&self) -> bool {
         matches!(self, SourceKind::Video { .. } | SourceKind::Device { .. } | SourceKind::Screen { .. } | SourceKind::Stream { .. } | SourceKind::List { .. } | SourceKind::Sequence { .. })
@@ -453,6 +474,9 @@ pub struct Input {
     /// Balance: -1 = only left, 1 = only right.
     #[serde(default)]
     pub pan: f32,
+    /// Which channels are used (index into CHANNEL_MODES).
+    #[serde(default)]
+    pub channels: u8,
     /// Pre-listening on the headphones.
     #[serde(skip)]
     pub solo: bool,
@@ -541,6 +565,7 @@ pub struct Input {
     pub layers: Vec<Layer>,
 }
 
+pub const CHANNEL_MODES: [&str; 5] = ["Stereo", "nur links (auf beide Seiten)", "nur rechts (auf beide Seiten)", "links und rechts tauschen", "beide zusammen (Mono)"];
 pub const ASPECT_MODES: [&str; 5] = ["wie die Quelle (einpassen)", "auf ganze Fläche strecken", "Fläche füllen (Ränder abschneiden)", "als 4:3 zeigen", "als 16:9 zeigen"];
 pub const CATEGORY_COLOURS: [(&str, [u8; 3]); 9] = [
     ("keine", [0, 0, 0]),
@@ -658,6 +683,7 @@ impl Input {
             bus_more: 0,
             gain_db: 0.0,
             pan: 0.0,
+            channels: 0,
             delay_ms: 0,
             solo: false,
             gate_on: false,

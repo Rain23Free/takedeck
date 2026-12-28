@@ -533,6 +533,16 @@ impl MixerApp {
                     i.name = name;
                 }
             }
+            "virtuellekamera" => {
+                let on = match w.get(1).copied() {
+                    Some("an") => true,
+                    Some("aus") => false,
+                    _ => !self.settings.vcam_on,
+                };
+                if on != self.settings.vcam_on {
+                    self.toggle_vcam();
+                }
+            }
             "meldung" => self.say(after(0)),
             _ => return Ok(None),
         }

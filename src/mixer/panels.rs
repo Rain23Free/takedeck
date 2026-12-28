@@ -16,11 +16,11 @@ impl MixerApp {
                 }
                 if ui.button("Projekt öffnen …").clicked() {
                     ui.close();
-                    self.open_project();
+                    self.open_project(true);
                 }
                 if ui.button("Projekt speichern …").clicked() {
                     ui.close();
-                    self.save_project();
+                    self.save_project(true);
                 }
                 ui.separator();
                 if ui.button("Beenden").clicked() {
@@ -76,6 +76,31 @@ impl MixerApp {
                     self.want_snapshot = true;
                     ui.close();
                 }
+                ui.separator();
+                let mut on = self.settings.vcam_on;
+                let state = self.vcam.as_ref().map(|v| v.1.state.lock().unwrap().clone());
+                let r = ui.checkbox(&mut on, "Virtuelle Kamera").on_hover_text(match &state {
+                    Some(Ok(t)) => format!("Virtuelle Kamera {t}"),
+                    Some(Err(e)) => e.clone(),
+                    None => "Die Sendung als Kamera in Zoom, Teams und anderen Programmen".into(),
+                });
+                if r.clicked() {
+                    self.toggle_vcam();
+                    ui.close();
+                }
+                if let Some(Err(e)) = &state {
+                    ui.colored_label(Color32::from_rgb(240, 130, 130), e);
+                }
+                if on {
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("vcamsrc").selected_text(["Sendung", "Vorschau", "Multiansicht 1", "Multiansicht 2"][self.settings.vcam_source.min(3)]).show_ui(ui, |ui| {
+                            for (k, n) in ["Sendung", "Vorschau", "Multiansicht 1", "Multiansicht 2"].iter().enumerate() {
+                                ui.selectable_value(&mut self.settings.vcam_source, k, *n);
+                            }
+                        });
+                        ui.checkbox(&mut self.settings.vcam_hd, "Full HD");
+                    });
+                }
             });
             ui.menu_button("Ansicht", |ui| {
                 if ui.checkbox(&mut self.show_mixes, "Zusätzliche Bildmischungen").clicked() {
@@ -121,6 +146,14 @@ impl MixerApp {
                 }
                 if ui.button("Kurzbefehle …").clicked() {
                     self.tools.show_shortcuts = true;
+                    ui.close();
+                }
+                if ui.button("Messgeräte …").on_hover_text("Helligkeit, Farben und Lautheit der Sendung messen").clicked() {
+                    self.scopes.show = true;
+                    ui.close();
+                }
+                if ui.button("Wiederholungen …").on_hover_text("Szenen der laufenden Sendung merken, aus mehreren Kameras zeigen und speichern").clicked() {
+                    self.replays.show = true;
                     ui.close();
                 }
                 if ui.button("Statistik …").clicked() {

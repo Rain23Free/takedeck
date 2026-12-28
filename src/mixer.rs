@@ -15,6 +15,7 @@ mod datawin;
 mod socialwin;
 mod overlaywin;
 mod flow;
+mod scopes;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -283,6 +284,8 @@ struct PlayRun {
     start: f64,
 }
 
+const CHOICE_KEY: &str = "neue_quelle";
+
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
     Camera,
@@ -375,6 +378,11 @@ pub struct MixerApp {
     /// Asked to stop: name of the Ablauf ("" = all).
     script_stop: Option<String>,
     vars: HashMap<String, String>,
+    /// Kinds whose file window is open.
+    open_choices: Vec<Choice>,
+    scopes: scopes::Scopes,
+    /// Virtual camera and what it was started with.
+    vcam: Option<(OffKey, crate::vcam::VCam)>,
     /// Slow changes: source, field, from, to, start, seconds.
     look_moves: Vec<(u32, usize, f32, f32, f64, f64)>,
     prev_overlays: [Option<u32>; 8],
@@ -667,6 +675,9 @@ impl MixerApp {
             scripts_running: Vec::new(),
             script_stop: None,
             vars: HashMap::new(),
+            open_choices: Vec::new(),
+            scopes: Default::default(),
+            vcam: None,
             look_moves: Vec::new(),
             prev_overlays: [None; 8],
             started: false,
@@ -871,14 +882,35 @@ impl MixerApp {
         });
     }
 
-    fn pick_image_file() -> Option<PathBuf> {
-        rfd::FileDialog::new()
-            .set_title("Bild auswählen")
-            .add_filter("Bilder", &["png", "jpg", "jpeg", "bmp", "gif", "webp"])
-            .pick_file()
+    fn pick_image_file(key: &str, hit: bool) -> Option<PathBuf> {
+        crate::files::file(key, hit, "Bild auswählen", ("Bilder", &sources::PICTURE_EXT))
     }
 
+    /// New source; kinds that need a file first show their file window and go on when it is closed.
     fn make_choice(&mut self, c: Choice) {
+        if crate::files::busy(CHOICE_KEY) {
+            self.say("Es ist noch ein Auswahlfenster offen – vielleicht liegt es hinter dem Programm. Bitte erst dort wählen oder abbrechen.");
+            return;
+        }
+        self.run_choice(c, true);
+        if crate::files::busy(CHOICE_KEY) && !self.open_choices.contains(&c) {
+            self.open_choices = vec![c];
+        }
+    }
+
+    fn poll_choices(&mut self) {
+        for c in std::mem::take(&mut self.open_choices) {
+            self.run_choice(c, false);
+            if crate::files::busy(CHOICE_KEY) {
+                self.open_choices.push(c);
+            }
+        }
+        if let Some(n) = crate::files::take_note() {
+            self.say(n);
+        }
+    }
+
+    fn run_choice(&mut self, c: Choice, hit: bool) {
         let n = self.inputs.len() + 1;
         let inp = match c {
             Choice::Camera => {
@@ -886,10 +918,7 @@ impl MixerApp {
                 self.new_input(&format!("Kamera {n}"), SourceKind::Camera { hue })
             }
             Choice::Video => {
-                let Some(path) = rfd::FileDialog::new()
-                    .set_title("Videodatei auswählen")
-                    .add_filter("Videos und Musik", &["mp4", "mov", "mxf", "avi", "mkv", "webm", "m4v", "mts", "m2ts", "mpg", "wmv", "gif", "mp3", "wav", "aac", "m4a", "flac", "ogg", "opus", "wma"])
-                    .pick_file()
+                let Some(path) = crate::files::file(CHOICE_KEY, hit, "Videodatei auswählen", ("Videos und Musik", &["mp4", "mov", "mxf", "avi", "mkv", "webm", "m4v", "mts", "m2ts", "mpg", "wmv", "gif", "mp3", "wav", "aac", "m4a", "flac", "ogg", "opus", "wma"]))
                 else {
                     return;
                 };
@@ -904,7 +933,7 @@ impl MixerApp {
                 return;
             }
             Choice::Image => {
-                let Some(path) = Self::pick_image_file() else { return };
+                let Some(path) = Self::pick_image_file(CHOICE_KEY, hit) else { return };
                 let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Bild".into());
                 let ps = path.to_string_lossy().to_string();
                 let i = self.new_input(&name, SourceKind::Image { path: ps.clone() });
@@ -1011,10 +1040,7 @@ impl MixerApp {
                 return;
             }
             Choice::Music => {
-                let Some(path) = rfd::FileDialog::new()
-                    .set_title("Musik- oder Tondatei auswählen")
-                    .add_filter("Ton", &["mp3", "wav", "aac", "m4a", "flac", "ogg", "opus", "wma"])
-                    .pick_file()
+                let Some(path) = crate::files::file(CHOICE_KEY, hit, "Musik- oder Tondatei auswählen", ("Ton", &["mp3", "wav", "aac", "m4a", "flac", "ogg", "opus", "wma"]))
                 else {
                     return;
                 };
@@ -1022,7 +1048,7 @@ impl MixerApp {
                 self.new_input(&name, SourceKind::Video { path: path.to_string_lossy().to_string(), looping: false })
             }
             Choice::Sequence => {
-                let Some(folder) = rfd::FileDialog::new().set_title("Ordner mit nummerierten Bildern (Bildfolge)").pick_folder() else { return };
+                let Some(folder) = crate::files::folder(CHOICE_KEY, hit, "Ordner mit nummerierten Bildern (Bildfolge)") else { return };
                 let name = folder.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Bildfolge".into());
                 self.new_input(&name, SourceKind::Sequence { folder: folder.to_string_lossy().to_string(), fps: 25.0, looping: true })
             }
@@ -1048,7 +1074,7 @@ impl MixerApp {
                 return;
             }
             Choice::Dvd => {
-                let Some(folder) = rfd::FileDialog::new().set_title("DVD-Laufwerk oder Ordner VIDEO_TS wählen").pick_folder() else { return };
+                let Some(folder) = crate::files::folder(CHOICE_KEY, hit, "DVD-Laufwerk oder Ordner VIDEO_TS wählen") else { return };
                 match crate::extras::dvd_path(&folder) {
                     Ok(path) => self.new_input("DVD", SourceKind::Video { path, looping: false }),
                     Err(e) => {
@@ -1058,7 +1084,7 @@ impl MixerApp {
                 }
             }
             Choice::PowerPoint => {
-                let Some(file) = rfd::FileDialog::new().set_title("Präsentation wählen").add_filter("Präsentation", &["pptx", "ppt", "pps", "ppsx", "odp"]).pick_file() else { return };
+                let Some(file) = crate::files::file(CHOICE_KEY, hit, "Präsentation wählen", ("Präsentation", &["pptx", "ppt", "pps", "ppsx", "odp"])) else { return };
                 let name = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Präsentation".into());
                 let mut i = self.new_input(&name, SourceKind::Slides { folder: String::new(), secs: 0.0 });
                 i.loading = true;
@@ -1110,17 +1136,14 @@ impl MixerApp {
             }
             Choice::Replay => self.new_input("Wiederholung", SourceKind::Replay { speed: 0.5, secs: 8.0 }),
             Choice::Web => {
-                let i = self.new_input("Webseite", SourceKind::Web { url: String::new(), secs: 10.0, transparent: false });
+                let i = self.new_input("Webseite", SourceKind::Web { url: String::new(), secs: 10.0, transparent: false, live: true, zoom: 1.5 });
                 let id = self.add(i);
                 self.preview = Some(id);
                 self.editing = Some(id);
                 return;
             }
             Choice::List => {
-                let Some(ps) = rfd::FileDialog::new()
-                    .set_title("Dateien für die Videoliste")
-                    .add_filter("Videos und Musik", &["mp4", "mov", "mxf", "avi", "mkv", "webm", "m4v", "mts", "mpg", "wmv", "mp3", "wav", "aac", "m4a", "flac", "ogg"])
-                    .pick_files()
+                let Some(ps) = crate::files::files(CHOICE_KEY, hit, "Dateien für die Videoliste", Some(("Videos und Musik", &["mp4", "mov", "mxf", "avi", "mkv", "webm", "m4v", "mts", "mpg", "wmv", "mp3", "wav", "aac", "m4a", "flac", "ogg"])))
                 else {
                     return;
                 };
@@ -1128,7 +1151,7 @@ impl MixerApp {
                 self.new_input("Videoliste", SourceKind::List { files, looping: true })
             }
             Choice::Slides => {
-                let Some(folder) = rfd::FileDialog::new().set_title("Ordner mit Bildern für die Diashow").pick_folder() else { return };
+                let Some(folder) = crate::files::folder(CHOICE_KEY, hit, "Ordner mit Bildern für die Diashow") else { return };
                 let name = folder.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Diashow".into());
                 self.new_input(&name, SourceKind::Slides { folder: folder.to_string_lossy().to_string(), secs: 5.0 })
             }
@@ -1646,11 +1669,11 @@ impl MixerApp {
         if self.still() {
             return;
         }
-        let mut wanted: HashMap<u32, (String, String, f32, bool)> = HashMap::new();
+        let mut wanted: HashMap<u32, (String, String, f32, bool, bool, f32)> = HashMap::new();
         for i in &self.inputs {
-            if let SourceKind::Web { url, secs, transparent } = &i.kind {
+            if let SourceKind::Web { url, secs, transparent, live, zoom } = &i.kind {
                 if !url.trim().is_empty() {
-                    wanted.insert(i.id, (format!("{url}|{secs}|{transparent}|{}", self.feed_failed.contains(&i.id)), url.trim().to_string(), *secs, *transparent));
+                    wanted.insert(i.id, (format!("{url}|{}|{transparent}|{live}|{zoom}|{}", if *live { 0.0 } else { *secs }, self.feed_failed.contains(&i.id)), web::full_address(url.trim()), *secs, *transparent, *live, *zoom));
                 }
             }
         }
@@ -1661,10 +1684,14 @@ impl MixerApp {
             }
             keep
         });
-        for (id, (key, url, secs, tr)) in wanted {
+        for (id, (key, url, secs, tr, live, zoom)) in wanted {
             if !self.web_pages.contains_key(&id) {
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                media::web_worker(id, url, secs, tr, stop.clone(), self.img_tx.clone());
+                if live {
+                    crate::browser::live(id, url, zoom, tr, stop.clone(), self.img_tx.clone());
+                } else {
+                    media::web_worker(id, url, secs, tr, zoom, stop.clone(), self.img_tx.clone());
+                }
                 self.web_pages.insert(id, (key, stop));
             }
         }
@@ -1953,6 +1980,42 @@ impl MixerApp {
         self.ndi_was_ready = ready;
     }
 
+    fn vcam_key(&self) -> Option<OffKey> {
+        let what = match self.settings.vcam_source {
+            1 => OffWhat::Preview,
+            2 => OffWhat::Multi(0),
+            3 => OffWhat::Multi(1),
+            _ => OffWhat::Program(0xFFFF),
+        };
+        self.settings.vcam_on.then_some((what, [1280, 1920][self.settings.vcam_hd as usize], [720, 1080][self.settings.vcam_hd as usize], false))
+    }
+
+    /// Virtual camera: started, stopped or changed as set.
+    fn sync_vcam(&mut self) {
+        let want = if self.still() { None } else { self.vcam_key() };
+        if self.vcam.as_ref().map(|v| v.0) == want {
+            return;
+        }
+        if self.vcam.take().is_some() && want.is_some() {
+            return; // the old one needs a moment to let go
+        }
+        if let Some(k) = want {
+            let slot = self.off_slot(k);
+            self.vcam = Some((k, crate::vcam::VCam::start(k.1, k.2, self.fps(), slot)));
+        }
+    }
+
+    fn toggle_vcam(&mut self) {
+        self.settings.vcam_on = !self.settings.vcam_on;
+        if self.settings.vcam_on && !crate::vcam::installed() {
+            self.settings.vcam_on = false;
+            self.say("Virtuelle Kamera: Es fehlt der Kamera-Treiber. Er kommt kostenlos mit OBS Studio (obsproject.com): einmal installieren, dann hier wieder einschalten.");
+            return;
+        }
+        let _ = self.settings.save();
+        self.say(if self.settings.vcam_on { "Virtuelle Kamera an – im anderen Programm als Kamera „OBS Virtual Camera“ wählen." } else { "Virtuelle Kamera aus." });
+    }
+
     /// What an output shows, rendered for it alone.
     fn out_what(o: &settings::OutputCfg) -> OffWhat {
         match o.source {
@@ -1991,6 +2054,8 @@ impl MixerApp {
         wanted.extend(self.replays.keys());
         wanted.extend(self.delay_bufs.values().map(|b| b.1));
         wanted.extend(self.net_off.iter().copied());
+        wanted.extend(self.scope_key());
+        wanted.extend(self.vcam_key());
         self.off_jobs.retain(|k, _| wanted.contains(k));
         self.off_targets.retain(|k, _| wanted.contains(k));
         for k in wanted {
@@ -4169,12 +4234,8 @@ impl MixerApp {
         }
     }
 
-    fn save_project(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Projekt speichern")
-            .add_filter("TakeDeck-Projekt", &["takedeck"])
-            .set_file_name("Projekt.takedeck")
-            .save_file()
+    fn save_project(&mut self, hit: bool) {
+        let Some(path) = crate::files::save("projekt_sichern", hit, "Projekt speichern", ("TakeDeck-Projekt", &["takedeck"]), "Projekt.takedeck")
         else {
             return;
         };
@@ -4238,11 +4299,8 @@ impl MixerApp {
         }
     }
 
-    fn open_project(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Projekt öffnen")
-            .add_filter("TakeDeck-Projekt", &["takedeck"])
-            .pick_file()
+    fn open_project(&mut self, hit: bool) {
+        if let Some(path) = crate::files::file("projekt_oeffnen", hit, "Projekt öffnen", ("TakeDeck-Projekt", &["takedeck"]))
         {
             self.load_project_from(&path);
         }
@@ -4293,6 +4351,7 @@ impl MixerApp {
         self.poll_text_files();
         self.sync_web();
         self.sync_outputs();
+        self.sync_vcam();
         self.poll_encoders();
         if let StreamState::Connecting(s) = self.stream {
             if self.now - s > 20.0 {
@@ -4305,12 +4364,21 @@ impl MixerApp {
             if let Some(inp) = self.inputs.iter_mut().find(|i| i.id == id) {
                 inp.loading = false;
                 match res {
-                    Ok(img) => inp.texture = Some(ctx.load_texture(format!("img{id}"), img, egui::TextureOptions::LINEAR)),
+                    Ok(img) => {
+                        inp.load_error = None;
+                        match &mut inp.texture {
+                            Some(t) => media::show_on(t, img),
+                            None => inp.texture = Some(ctx.load_texture(format!("img{id}"), img, media::TEX)),
+                        }
+                    }
                     Err(e) => inp.load_error = Some(e),
                 }
             }
         }
 
+        self.poll_choices();
+        self.save_project(false);
+        self.open_project(false);
         self.step_script();
         self.step_moves();
         self.step_playlist();
@@ -4351,6 +4419,7 @@ impl MixerApp {
                     solo: inp.solo,
                     delay_ms: inp.delay_ms,
                     pan: inp.pan,
+                    channels: inp.channels,
                     fx: inp.fx_cfg().to_fx(),
                 });
             }

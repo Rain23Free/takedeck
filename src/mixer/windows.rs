@@ -454,6 +454,7 @@ impl MixerApp {
             return;
         };
         let feed = inp.kind.is_feed();
+        let mut pick_lut = false;
         let pick = |ui: &mut egui::Ui, salt: (&str, usize), v: &mut u32, list: &[(u32, String)], none: &str| {
             let shown = list.iter().find(|o| o.0 == *v).map_or(none.to_string(), |o| o.1.clone());
             egui::ComboBox::from_id_salt(salt).selected_text(shown).width(130.0).show_ui(ui, |ui| {
@@ -592,10 +593,9 @@ impl MixerApp {
                             ui.label("Datei");
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(path.as_str()).small());
-                                if ui.button("Andere Datei …").clicked() {
-                                    if let Some(p) = rfd::FileDialog::new()
-                                        .add_filter("Videos und Musik", &["mp4", "mov", "mxf", "avi", "mkv", "webm", "m4v", "mts", "m2ts", "mpg", "wmv", "gif", "mp3", "wav", "aac", "m4a", "flac", "ogg", "opus", "wma"])
-                                        .pick_file()
+                                {
+                                    let hit = ui.button("Andere Datei …").clicked();
+                                    if let Some(p) = crate::files::file(&format!("video{id}"), hit, "", ("Videos und Musik", &["mp4", "mov", "mxf", "avi", "mkv", "webm", "m4v", "mts", "m2ts", "mpg", "wmv", "gif", "mp3", "wav", "aac", "m4a", "flac", "ogg", "opus", "wma"]))
                                     {
                                         *path = p.to_string_lossy().to_string();
                                         restart = true;
@@ -790,8 +790,9 @@ impl MixerApp {
                             ui.label("Ordner");
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(if folder.is_empty() { "(keiner)" } else { folder.as_str() }).small());
-                                if ui.button("Ordner wählen …").clicked() {
-                                    if let Some(p) = rfd::FileDialog::new().set_title("Ordner mit nummerierten Bildern").pick_folder() {
+                                {
+                                    let hit = ui.button("Ordner wählen …").clicked();
+                                    if let Some(p) = crate::files::folder(&format!("folge{id}"), hit, "Ordner mit nummerierten Bildern") {
                                         *folder = p.to_string_lossy().to_string();
                                         restart = true;
                                     }
@@ -1008,7 +1009,7 @@ impl MixerApp {
                             }
                             ui.end_row();
                         }
-                        SourceKind::Web { url, secs, transparent } => {
+                        SourceKind::Web { url, secs, transparent, live, zoom } => {
                             ui.label("Adresse");
                             ui.vertical(|ui| {
                                 ui.add(egui::TextEdit::singleline(url).desired_width(320.0).hint_text("https://…  oder Datei: file:///C:/…/grafik.html"));
@@ -1017,8 +1018,19 @@ impl MixerApp {
                                 }
                             });
                             ui.end_row();
-                            ui.label("Auffrischen alle");
-                            ui.add(egui::Slider::new(secs, 2.0..=300.0).logarithmic(true).suffix(" s"));
+                            ui.label("Bild");
+                            ui.horizontal(|ui| {
+                                ui.checkbox(live, "live (bewegt)").on_hover_text("Die Seite läuft ständig mit. Ausgeschaltet wird nur alle paar Sekunden ein Foto gemacht – das spart Rechenzeit.");
+                                if !*live {
+                                    ui.add(egui::Slider::new(secs, 2.0..=300.0).logarithmic(true).prefix("alle ").suffix(" s"));
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("Größe des Inhalts");
+                            let mut pc = *zoom * 100.0;
+                            if ui.add(egui::Slider::new(&mut pc, 25.0..=400.0).suffix(" %").max_decimals(0)).on_hover_text("Größer = Schrift und Elemente der Seite werden größer").drag_stopped() || (*zoom * 100.0 - pc).abs() > 0.5 && !ui.input(|i| i.pointer.any_down()) {
+                                *zoom = pc / 100.0;
+                            }
                             ui.end_row();
                             ui.label("Hintergrund");
                             ui.checkbox(transparent, "durchsichtig (für Einblendungen)");
@@ -1049,10 +1061,9 @@ impl MixerApp {
                                     files.remove(k);
                                     restart = true;
                                 }
-                                if ui.button("+ Dateien hinzufügen …").clicked() {
-                                    if let Some(ps) = rfd::FileDialog::new()
-                                        .add_filter("Videos und Musik", &["mp4", "mov", "mxf", "avi", "mkv", "webm", "m4v", "mts", "mpg", "wmv", "mp3", "wav", "aac", "m4a", "flac", "ogg"])
-                                        .pick_files()
+                                {
+                                    let hit = ui.button("+ Dateien hinzufügen …").clicked();
+                                    if let Some(ps) = crate::files::files(&format!("liste{id}"), hit, "", Some(("Videos und Musik", &["mp4", "mov", "mxf", "avi", "mkv", "webm", "m4v", "mts", "mpg", "wmv", "mp3", "wav", "aac", "m4a", "flac", "ogg"])))
                                     {
                                         let was_empty = files.is_empty();
                                         files.extend(ps.into_iter().map(|p| p.to_string_lossy().to_string()));
@@ -1090,8 +1101,9 @@ impl MixerApp {
                             ui.label("Ordner");
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(if folder.is_empty() { "(keiner)" } else { folder.as_str() }).small());
-                                if ui.button("Ordner wählen …").clicked() {
-                                    if let Some(p) = rfd::FileDialog::new().set_title("Ordner mit Bildern").pick_folder() {
+                                {
+                                    let hit = ui.button("Ordner wählen …").clicked();
+                                    if let Some(p) = crate::files::folder(&format!("dia{id}"), hit, "Ordner mit Bildern") {
                                         *folder = p.to_string_lossy().to_string();
                                         restart = true;
                                     }
@@ -1116,8 +1128,9 @@ impl MixerApp {
                             ui.label("Datei");
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(path.as_str()).small());
-                                if ui.button("Andere Datei …").clicked() {
-                                    if let Some(p) = MixerApp::pick_image_file() {
+                                {
+                                    let hit = ui.button("Andere Datei …").clicked();
+                                    if let Some(p) = MixerApp::pick_image_file(&format!("bild{id}"), hit) {
                                         *path = p.to_string_lossy().to_string();
                                         reload = Some(path.clone());
                                     }
@@ -1143,8 +1156,9 @@ impl MixerApp {
                         ui.label("Text aus Datei");
                         ui.horizontal(|ui| {
                             if inp.text_file.is_empty() {
-                                if ui.button("Textdatei wählen …").on_hover_text("Zeile 1 und 2 der Datei werden angezeigt und bei jeder Änderung sofort erneuert – z. B. für Spielstände. Namensliste: je Zeile „Name;Funktion“, dann mit „Nächster“ weiterschalten.").clicked() {
-                                    if let Some(p) = rfd::FileDialog::new().add_filter("Text", &["txt", "csv"]).pick_file() {
+                                {
+                                    let hit = ui.button("Textdatei wählen …").on_hover_text("Zeile 1 und 2 der Datei werden angezeigt und bei jeder Änderung sofort erneuert – z. B. für Spielstände. Namensliste: je Zeile „Name;Funktion“, dann mit „Nächster“ weiterschalten.").clicked();
+                                    if let Some(p) = crate::files::file(&format!("text{id}"), hit, "", ("Text", &["txt", "csv"])) {
                                         inp.text_file = p.to_string_lossy().to_string();
                                     }
                                 }
@@ -1214,6 +1228,11 @@ impl MixerApp {
                                 inp.pan = 0.0;
                             }
                         });
+                        ui.end_row();
+                        ui.label("Kanäle");
+                        let mut c = inp.channels as usize;
+                        small_combo(ui, ("chan", 0), &mut c, &sources::CHANNEL_MODES, 220.0);
+                        inp.channels = c as u8;
                         ui.end_row();
                         ui.label("Ton verzögern");
                         ui.add(egui::Slider::new(&mut inp.delay_ms, 0..=1000).suffix(" ms")).on_hover_text("Wenn der Ton vor dem Bild kommt (lippensynchron)");
@@ -1303,7 +1322,7 @@ impl MixerApp {
                     }
                 }
                 3 => {
-                    if feed {
+                    if inp.kind.has_picture() {
                         let lk = &mut inp.look;
                         egui::Grid::new("look_col").num_columns(2).spacing(vec2(10.0, 7.0)).show(ui, |ui| {
                             ui.label("Helligkeit");
@@ -1325,15 +1344,42 @@ impl MixerApp {
                             ui.add(egui::Slider::new(&mut lk.sharpen, 0.0..=2.0).max_decimals(2));
                             ui.end_row();
                         });
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Farbtabelle (LUT, .cube)").strong());
+                        ui.horizontal(|ui| {
+                            let name = std::path::Path::new(&lk.lut).file_name().map_or("keine".to_string(), |n| n.to_string_lossy().to_string());
+                            if ui.button("Datei wählen …").on_hover_text("z. B. eine Tabelle, die Log-Aufnahmen der Kamera in normale Farben umrechnet").clicked() {
+                                pick_lut = true;
+                            }
+                            ui.add(egui::Label::new(name).truncate()).on_hover_text(&lk.lut);
+                            if !lk.lut.is_empty() && ui.small_button("✖").on_hover_text("Keine Farbtabelle").clicked() {
+                                lk.lut.clear();
+                            }
+                        });
+                        if !lk.lut.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.label("Stärke");
+                                ui.add(egui::Slider::new(&mut lk.lut_amount, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)));
+                            });
+                            if let Some(e) = crate::lut::problem(&lk.lut) {
+                                ui.horizontal(|ui| {
+                                    ui.colored_label(Color32::from_rgb(240, 130, 130), format!("⚠ {e}"));
+                                    if ui.small_button("Noch einmal lesen").clicked() {
+                                        crate::lut::forget(&lk.lut);
+                                    }
+                                });
+                            }
+                        }
+                        ui.add_space(4.0);
                         if ui.button("Farbe zurücksetzen").clicked() {
                             (lk.brightness, lk.contrast, lk.saturation, lk.gamma, lk.hue, lk.sharpen) = (0.0, 1.0, 1.0, 1.0, 0.0, 0.0);
                         }
                     } else {
-                        ui.label(RichText::new("Farbregler wirken auf Videos, Kameras, Bildschirm, Bildfolgen und Streams.").color(Color32::from_gray(160)));
+                        ui.label(RichText::new("Farbregler wirken auf alle Quellen mit einem Bild (nicht auf gezeichnete wie Titel, Farbe oder Uhr).").color(Color32::from_gray(160)));
                     }
                 }
                 4 => {
-                    if feed {
+                    if inp.kind.has_picture() {
                         let lk = &mut inp.look;
                         ui.label(RichText::new("Verschiebt die Farben in dunklen, mittleren und hellen Bildteilen getrennt.").small().color(Color32::from_gray(170)));
                         egui::Grid::new("look_bal").num_columns(4).spacing(vec2(10.0, 7.0)).show(ui, |ui| {
@@ -1354,11 +1400,11 @@ impl MixerApp {
                             lk.balance = [[0.0; 3]; 3];
                         }
                     } else {
-                        ui.label(RichText::new("Die Farbkorrektur wirkt auf Videos, Kameras, Bildschirm, Bildfolgen und Streams.").color(Color32::from_gray(160)));
+                        ui.label(RichText::new("Die Farbkorrektur wirkt auf alle Quellen mit einem Bild (nicht auf gezeichnete wie Titel, Farbe oder Uhr).").color(Color32::from_gray(160)));
                     }
                 }
                 5 => {
-                    if feed {
+                    if inp.kind.has_picture() {
                         let lk = &mut inp.look;
                         egui::Grid::new("look_key").num_columns(2).spacing(vec2(10.0, 7.0)).show(ui, |ui| {
                             ui.label("Farbe ausstanzen");
@@ -1376,6 +1422,12 @@ impl MixerApp {
                             ui.label("Toleranz");
                             ui.add(egui::Slider::new(&mut lk.key_amount, 0.05..=0.6).max_decimals(2)).on_hover_text("Wie ähnlich eine Farbe sein muss, um durchsichtig zu werden");
                             ui.end_row();
+                            ui.label("Weicher Rand");
+                            ui.add(egui::Slider::new(&mut lk.key_soft, 0.0..=0.5).max_decimals(2)).on_hover_text("Übergang zwischen durchsichtig und sichtbar, z. B. für Haare");
+                            ui.end_row();
+                            ui.label("Farbsaum entfernen");
+                            ui.add(egui::Slider::new(&mut lk.key_spill, 0.0..=1.0).max_decimals(2)).on_hover_text("Nimmt den grünen oder blauen Schimmer von Haut und Haaren");
+                            ui.end_row();
                             ui.label("Schwarz ausstanzen");
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut lk.luma, "dunkle Teile durchsichtig");
@@ -1384,7 +1436,7 @@ impl MixerApp {
                             ui.end_row();
                         });
                     } else {
-                        ui.label(RichText::new("Ausstanzen wirkt auf Videos, Kameras, Bildschirm, Bildfolgen und Streams.").color(Color32::from_gray(160)));
+                        ui.label(RichText::new("Ausstanzen wirkt auf alle Quellen mit einem Bild (nicht auf gezeichnete wie Titel, Farbe oder Uhr).").color(Color32::from_gray(160)));
                     }
                 }
                 6 => {
@@ -1656,6 +1708,11 @@ impl MixerApp {
         }
         if open_rules {
             self.open_settings(Page::Activators);
+        }
+        if let Some(p) = crate::files::file(&format!("lut{id}"), pick_lut, "Farbtabelle wählen", ("Farbtabellen", &["cube"])) {
+            if let Some(i) = self.inputs.iter_mut().find(|i| i.id == id) {
+                i.look.lut = p.to_string_lossy().to_string();
+            }
         }
         if enable_web {
             self.settings.web_enabled = true;
@@ -2100,16 +2157,18 @@ impl MixerApp {
         if req.install_ndi {
             self.start_ndi_install();
         }
-        if req.pick_rec_folder {
-            if let Some(dir) = rfd::FileDialog::new().set_title("Speicherort wählen").pick_folder() {
+        {
+            let hit = req.pick_rec_folder;
+            if let Some(dir) = crate::files::folder("rec_folder", hit, "Speicherort wählen") {
                 draft.rec_folder = dir.to_string_lossy().to_string();
             }
         }
         if reset {
             draft = Settings::default();
         }
-        if import {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Einstellungen", &["json"]).pick_file() {
+        {
+            let hit = import;
+            if let Some(p) = crate::files::file("set_import", hit, "", ("Einstellungen", &["json"])) {
                 match std::fs::read_to_string(&p)
                     .map_err(|e| e.to_string())
                     .and_then(|s| serde_json::from_str::<Settings>(&s).map_err(|e| e.to_string()))
@@ -2119,11 +2178,9 @@ impl MixerApp {
                 }
             }
         }
-        if export {
-            if let Some(p) = rfd::FileDialog::new()
-                .add_filter("Einstellungen", &["json"])
-                .set_file_name("TakeDeck-Einstellungen.json")
-                .save_file()
+        {
+            let hit = export;
+            if let Some(p) = crate::files::save("set_export", hit, "", ("Einstellungen", &["json"]), "TakeDeck-Einstellungen.json")
             {
                 let r = serde_json::to_string_pretty(&draft)
                     .map_err(|e| e.to_string())

@@ -125,8 +125,9 @@ impl MixerApp {
                 let running = self.conv.job.is_some();
                 ui.add_enabled_ui(!running, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button("Dateien hinzufügen …").clicked() {
-                            if let Some(v) = rfd::FileDialog::new().set_title("Dateien zum Umwandeln").pick_files() {
+                        {
+                            let hit = ui.button("Dateien hinzufügen …").clicked();
+                            if let Some(v) = crate::files::files("conv_files", hit, "Dateien zum Umwandeln", None) {
                                 self.conv.files.extend(v);
                             }
                         }
@@ -171,8 +172,11 @@ impl MixerApp {
                         ui.horizontal(|ui| {
                             let t = self.conv.folder.as_ref().map_or("neben der Originaldatei".to_string(), |d| d.display().to_string());
                             ui.label(RichText::new(t).small());
-                            if ui.button("Ordner …").clicked() {
-                                self.conv.folder = rfd::FileDialog::new().pick_folder();
+                            {
+                                let hit = ui.button("Ordner …").clicked();
+                                if let Some(p) = crate::files::folder("conv_folder", hit, "") {
+                                    self.conv.folder = Some(p);
+                                }
                             }
                             if self.conv.folder.is_some() && ui.small_button("✖").clicked() {
                                 self.conv.folder = None;
@@ -215,13 +219,20 @@ impl MixerApp {
                     ui.set_width(540.0);
                     ui.label(RichText::new("Ein Video bearbeiten").strong());
                     ui.horizontal(|ui| {
-                        if ui.button("Video wählen …").clicked() {
-                            if let Some(f) = rfd::FileDialog::new().add_filter("Videos", &VIDEO_EXT).pick_file() {
-                                self.conv.video_len = convert::duration(&ffmpeg, &f);
+                        {
+                            let hit = ui.button("Video wählen …").clicked();
+                            if let Some(f) = crate::files::file("conv_video", hit, "", ("Videos", &VIDEO_EXT)) {
+                                let (ff, f2) = (ffmpeg.clone(), f.clone());
+                                crate::files::work("conv_len", true, move || convert::duration(&ff, &f2));
+                                self.conv.video_len = None;
                                 self.conv.from = 0.0;
-                                self.conv.to = self.conv.video_len.unwrap_or(10.0);
+                                self.conv.to = 10.0;
                                 self.conv.video = Some(f);
                             }
+                        }
+                        if let Some(d) = crate::files::work("conv_len", false, || None::<f64>) {
+                            self.conv.video_len = d;
+                            self.conv.to = d.unwrap_or(10.0);
                         }
                         if let Some(v) = &self.conv.video {
                             ui.label(RichText::new(v.display().to_string()).small());
@@ -275,15 +286,21 @@ impl MixerApp {
                         self.conv.join.swap(k, k - 1);
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Videos hinzufügen …").clicked() {
-                            if let Some(v) = rfd::FileDialog::new().add_filter("Videos", &VIDEO_EXT).pick_files() {
+                        {
+                            let hit = ui.button("Videos hinzufügen …").clicked();
+                            if let Some(v) = crate::files::files("conv_join", hit, "", Some(("Videos", &VIDEO_EXT))) {
                                 self.conv.join.extend(v);
                             }
                         }
-                        if ui.add_enabled(self.conv.join.len() >= 2, egui::Button::new("Zusammenfügen (1080p)")).clicked() {
-                            if let Some(s) = convert::join_step(&ffmpeg, &self.conv.join, 1080) {
-                                run = Some(("Zusammenfügen".into(), vec![s]));
-                            }
+                        let wait = crate::files::busy("conv_join_len");
+                        let hit = ui.add_enabled(self.conv.join.len() >= 2 && !wait, egui::Button::new("Zusammenfügen (1080p)")).clicked();
+                        if wait {
+                            ui.add(egui::Spinner::new());
+                            ui.label("Videos werden gelesen …");
+                        }
+                        let (ff, list) = (ffmpeg.clone(), if hit { self.conv.join.clone() } else { Vec::new() });
+                        if let Some(Some(s)) = crate::files::work("conv_join_len", hit, move || convert::join_step(&ff, &list, 1080)) {
+                            run = Some(("Zusammenfügen".into(), vec![s]));
                         }
                     });
                 });

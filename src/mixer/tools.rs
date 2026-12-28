@@ -92,6 +92,7 @@ impl MixerApp {
         self.ui_bus_manager(ctx);
         self.ui_shortcut_buttons(ctx);
         self.ui_stats(ctx);
+        self.ui_scopes(ctx);
         self.ui_diag(ctx);
     }
 
