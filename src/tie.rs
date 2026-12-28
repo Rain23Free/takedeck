@@ -1,6 +1,22 @@
 //! Helper programs that must never outlive TakeDeck – not even when it crashes.
 
-use std::process::Child;
+use std::process::{Child, Command};
+
+/// This same program once more as a helper (see `main`), without a console window.
+pub fn own_exe(args: &[&str]) -> Command {
+    let mut c = Command::new(std::env::current_exe().unwrap_or_else(|_| "takedeck".into()));
+    // the test program passes its helpers through a "test" of its own
+    #[cfg(test)]
+    c.args(["helper_program", "--ignored", "--nocapture", "--quiet"]).env("TAKEDECK_HELPER", args.join("\u{1}"));
+    #[cfg(not(test))]
+    c.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c
+}
 
 /// Ties `c` (and everything it starts) to this program: Windows ends it together with TakeDeck.
 #[cfg(windows)]

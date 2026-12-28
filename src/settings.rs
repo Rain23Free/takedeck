@@ -2118,6 +2118,7 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
             });
             ui.add_space(8.0);
             note(ui, "Ton kommt aus Videodateien, Mikrofonen (+ Quelle → Kamera / Mikrofon) und dem Testton. Gemischt wird mit 48 kHz Stereo; die Summe geht in Aufnahme und Livestream.");
+            crate::asio::ui(ui);
             if !info.monitor_status.is_empty() {
                 ui.colored_label(Color32::from_rgb(240, 130, 130), info.monitor_status);
             }
@@ -2142,6 +2143,11 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
                     ui.end_row();
                 }
             });
+            ui.add_space(6.0);
+            crate::asio::ui(ui);
+            if !info.monitor_status.is_empty() {
+                ui.colored_label(Color32::from_rgb(240, 130, 130), info.monitor_status);
+            }
         }
         Page::WebController => {
             note(ui, "Steuern per Handy, Tablet oder zweitem Rechner im selben Netzwerk: Adresse im Browser öffnen. Unter /tally zeigt ein Handy als Signallicht, ob seine Kamera auf Sendung ist. Befehle von außen: /api/cmd?c=Sendung%202");

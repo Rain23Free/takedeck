@@ -175,6 +175,7 @@ pub struct FxCfg {
     pub comp_ratio: f32,
     /// Built-in effects: (number in audio::PLUGINS, amount 0..1).
     pub plugins: Vec<(u8, f32)>,
+    pub vst: Vec<crate::vst::VstCfg>,
 }
 
 impl Default for FxCfg {
@@ -190,6 +191,7 @@ impl Default for FxCfg {
             comp_db: comp_default(),
             comp_ratio: ratio_default(),
             plugins: Vec::new(),
+            vst: Vec::new(),
         }
     }
 }
@@ -204,6 +206,7 @@ impl FxCfg {
             gate_db: self.gate_on.then_some(self.gate_db),
             comp: self.comp_on.then_some((self.comp_db, self.comp_ratio)),
             plugins: self.plugins.clone(),
+            vst: self.vst.iter().filter(|v| v.on).filter_map(|v| crate::vst::get(v.uid)).collect(),
         }
     }
 
@@ -221,6 +224,9 @@ impl FxCfg {
         }
         if self.eq.iter().any(|e| e.abs() > 0.05) {
             v.push(format!("Klang {:+.0}/{:+.0}/{:+.0} dB", self.eq[0], self.eq[1], self.eq[2]));
+        }
+        for e in self.vst.iter().filter(|e| e.on) {
+            v.push(e.name.clone());
         }
         for (k, a) in &self.plugins {
             v.push(format!("{} {:.0} %", crate::audio::PLUGINS[(*k as usize).min(7)], a * 100.0));
@@ -504,6 +510,8 @@ pub struct Input {
     pub denoise: bool,
     #[serde(default)]
     pub plugins: Vec<(u8, f32)>,
+    #[serde(default)]
+    pub vst: Vec<crate::vst::VstCfg>,
     /// Text from a data source (see Extras → Datenquellen).
     #[serde(default)]
     pub data: crate::datasrc::DataLink,
@@ -646,6 +654,7 @@ impl Input {
             comp_db: self.comp_db,
             comp_ratio: self.comp_ratio,
             plugins: self.plugins.clone(),
+            vst: self.vst.clone(),
         }
     }
 
@@ -660,6 +669,7 @@ impl Input {
         self.comp_db = c.comp_db;
         self.comp_ratio = c.comp_ratio;
         self.plugins = c.plugins;
+        self.vst = c.vst;
     }
 }
 
@@ -700,6 +710,7 @@ impl Input {
             agc: false,
             denoise: false,
             plugins: Vec::new(),
+            vst: Vec::new(),
             data: Default::default(),
             frozen: false,
             slide: 0,

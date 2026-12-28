@@ -78,8 +78,8 @@ pub const PLUGINS: [&str; 8] = [
 ];
 
 /// Sound processing of a source or an output. Order: gain → noise removal → gate →
-/// equalizer → effects → automatic level → compressor.
-#[derive(Clone, Default, PartialEq, Debug)]
+/// equalizer → effects → VST3 effects → automatic level → compressor.
+#[derive(Clone, Default)]
 pub struct Fx {
     /// Extra gain in dB.
     pub gain_db: f32,
@@ -95,6 +95,8 @@ pub struct Fx {
     pub comp: Option<(f32, f32)>,
     /// Built-in effects: (index into PLUGINS, amount 0..1).
     pub plugins: Vec<(u8, f32)>,
+    /// VST3 effects of other makers.
+    pub vst: Vec<Arc<crate::vst::Host>>,
 }
 
 /// One filter stage (biquad) with its memory for both channels.
@@ -474,6 +476,9 @@ fn process(b: &mut [f32], st: &mut FxState, fx: &Fx) {
         }
         st.plugins[i].run(b, *amount);
     }
+    for v in &fx.vst {
+        v.run(b);
+    }
     if fx.agc {
         auto_level(b, st);
     } else {
@@ -651,7 +656,7 @@ impl Engine {
         self.outs[o].running = true;
         let (buf, status, dev) = (self.outs[o].buf.clone(), self.monitor_status.clone(), self.outs[o].device.clone());
         std::thread::spawn(move || {
-            if let Err(e) = run_monitor(buf, stop, &dev) {
+            if let Err(e) = run_monitor(buf, stop, &dev, &status) {
                 *status.lock().unwrap() = e;
             }
         });
@@ -880,8 +885,41 @@ fn mix_loop(params: Arc<Mutex<Params>>, levels: Arc<Mutex<Levels>>, sinks: Arc<M
     }
 }
 
+/// Turns incoming sound of a device into 48 kHz.
+pub struct RateIn {
+    step: f64,
+    pos: f64,
+    last: [f32; 2],
+    out: Vec<f32>,
+}
+
+impl RateIn {
+    pub fn new(rate: f64) -> RateIn {
+        RateIn { step: rate / RATE as f64, pos: 0.0, last: [0.0; 2], out: Vec::new() }
+    }
+    /// `b`: stereo samples in the device's rate.
+    pub fn push(&mut self, b: &[f32], buf: &AudioBuf) {
+        if (self.step - 1.0).abs() < 1e-6 {
+            push_samples(buf, b, 0.3);
+            return;
+        }
+        self.out.clear();
+        for f in b.chunks_exact(2) {
+            // `pos` = place of the next wanted value between the last sample and this one
+            while self.pos < 1.0 {
+                let k = self.pos as f32;
+                self.out.extend([self.last[0] + (f[0] - self.last[0]) * k, self.last[1] + (f[1] - self.last[1]) * k]);
+                self.pos += self.step;
+            }
+            self.pos -= 1.0;
+            self.last = [f[0], f[1]];
+        }
+        push_samples(buf, &self.out, 0.3);
+    }
+}
+
 /// Turns 48 kHz stereo into the speaker's rate.
-struct Resampler {
+pub struct Resampler {
     buf: AudioBuf,
     step: f64,
     frac: f64,
@@ -891,7 +929,13 @@ struct Resampler {
 }
 
 impl Resampler {
-    fn next(&mut self) -> [f32; 2] {
+    pub fn new(buf: AudioBuf, rate: f64) -> Resampler {
+        Resampler { buf, step: RATE as f64 / rate, frac: 0.0, prev: [0.0; 2], cur: [0.0; 2], primed: false }
+    }
+    pub fn set_rate(&mut self, rate: f64) {
+        self.step = RATE as f64 / rate;
+    }
+    pub fn next(&mut self) -> [f32; 2] {
         self.frac += self.step;
         while self.frac >= 1.0 {
             self.frac -= 1.0;
@@ -941,7 +985,18 @@ where
     .map_err(|e| format!("Tonausgabe: {e}"))
 }
 
-fn run_monitor(buf: AudioBuf, stop: Arc<AtomicBool>, device: &str) -> Result<(), String> {
+fn run_monitor(buf: AudioBuf, stop: Arc<AtomicBool>, device: &str, status: &Mutex<String>) -> Result<(), String> {
+    if let Some((driver, first)) = crate::asio::parse(device) {
+        let tap = crate::asio::output(driver, first, buf);
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+            let s = tap.state();
+            if *status.lock().unwrap() != s {
+                *status.lock().unwrap() = s;
+            }
+        }
+        return Ok(());
+    }
     let host = cpal::default_host();
     let dev = if device.is_empty() {
         None
@@ -952,7 +1007,7 @@ fn run_monitor(buf: AudioBuf, stop: Arc<AtomicBool>, device: &str) -> Result<(),
     let sup = dev.default_output_config().map_err(|e| format!("Tonausgabe: {e}"))?;
     let fmt = sup.sample_format();
     let cfg: cpal::StreamConfig = sup.into();
-    let rs = Resampler { buf, step: RATE as f64 / cfg.sample_rate.0 as f64, frac: 0.0, prev: [0.0; 2], cur: [0.0; 2], primed: false };
+    let rs = Resampler::new(buf, cfg.sample_rate.0 as f64);
     let stream = match fmt {
         cpal::SampleFormat::F32 => build::<f32>(&dev, &cfg, rs)?,
         cpal::SampleFormat::I16 => build::<i16>(&dev, &cfg, rs)?,

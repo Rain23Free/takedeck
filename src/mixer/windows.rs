@@ -371,6 +371,15 @@ impl MixerApp {
                                         pick = Some((name.clone(), sound));
                                     }
                                 }
+                                if sound {
+                                    for name in crate::asio::names(true) {
+                                        if ui.add(egui::Button::new(&name).min_size(vec2(340.0, 26.0))).clicked() {
+                                            pick = Some((name, true));
+                                        }
+                                    }
+                                    ui.add_space(4.0);
+                                    crate::asio::ui(ui);
+                                }
                                 ui.add_space(8.0);
                             }
                         });
@@ -2001,7 +2010,8 @@ impl MixerApp {
         }
         let inputs: Vec<(u32, String)> = self.inputs.iter().map(|i| (i.id, i.name.clone())).collect();
         let script_running = (!self.scripts_running.is_empty()).then(|| self.scripts_running.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join(", "));
-        let audio_outs: Vec<String> = self.audio.outputs.lock().unwrap().clone();
+        let mut audio_outs: Vec<String> = self.audio.outputs.lock().unwrap().clone();
+        audio_outs.extend(crate::asio::names(false));
         let monitor_status: String = self.audio.monitor_status.lock().unwrap().clone();
         let ip = web::local_ip();
         let out_states = self.out_states();

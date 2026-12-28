@@ -354,6 +354,7 @@ pub struct MixerApp {
     bus_levels: [f32; audio::N_BUS],
     pub(crate) fx_window: Option<FxTarget>,
     pub(crate) fx_tab: usize,
+    pub(crate) vst_pick: fxwin::VstPick,
     pub(crate) mixer_open: [bool; 2],
     pub(crate) tools: tools::Tools,
     pub(crate) conv: convwin::ConvState,
@@ -491,6 +492,7 @@ pub struct MixerApp {
     warn_counts: (u64, u64),
     last_text_poll: f64,
     stingers: Vec<Option<Stinger>>,
+    asio_in: HashMap<u32, (crate::asio::Tap, audio::AudioBuf)>,
     web_pages: HashMap<u32, (String, std::sync::Arc<std::sync::atomic::AtomicBool>, audio::AudioBuf)>,
     midi: Option<crate::midi::Desk>,
     /// NDI/OMT sources being received (settings key, receiver, last picture number).
@@ -620,6 +622,7 @@ impl MixerApp {
             last_text_poll: 0.0,
             stingers: (0..8).map(|_| None).collect(),
             stinger_rx: (0..8).map(|_| None).collect(),
+            asio_in: HashMap::new(),
             web_pages: HashMap::new(),
             midi: None,
             net_recvs: HashMap::new(),
@@ -707,6 +710,7 @@ impl MixerApp {
             bus_levels: [0.0; audio::N_BUS],
             fx_window: None,
             fx_tab: 0,
+            vst_pick: Default::default(),
             mixer_open: [true, true],
             tools: tools::Tools::default(),
             conv: convwin::ConvState::default(),
@@ -1201,6 +1205,7 @@ impl MixerApp {
         self.stop_feed(id);
         self.net_recvs.remove(&id);
         self.loopbacks.remove(&id);
+        self.asio_in.remove(&id);
         if let Some((_, stop, _)) = self.web_pages.remove(&id) {
             stop.store(true, Ordering::Relaxed);
         }
@@ -1827,6 +1832,14 @@ impl MixerApp {
                 if name == crate::extras::PC_SOUND {
                     let lb = self.loopbacks.entry(inp.id).or_insert_with(|| crate::extras::Loopback::start(""));
                     inp.load_error = lb.error.lock().unwrap().clone();
+                    continue;
+                }
+                if let Some((driver, first)) = crate::asio::parse(name) {
+                    let t = self.asio_in.entry(inp.id).or_insert_with(|| {
+                        let buf = audio::new_buf();
+                        (crate::asio::input(driver, first, buf.clone()), buf)
+                    });
+                    inp.load_error = Some(t.0.state()).filter(|s| !s.is_empty());
                     continue;
                 }
                 if !self.afeeds.contains_key(&inp.id) && !self.feed_failed.contains(&inp.id) {
@@ -4475,6 +4488,7 @@ impl MixerApp {
         self.tick_overlays(ctx);
         self.sync_webpages();
         self.sync_midi();
+        self.sync_vst();
         self.sync_delays(ctx);
         self.sync_net_inputs(ctx);
         self.sync_guests(ctx);
@@ -4540,7 +4554,8 @@ impl MixerApp {
                     .afeeds
                     .get(&inp.id)
                     .map(|a| audio::StripSrc::Buf(a.buf.clone()))
-                    .or_else(|| self.loopbacks.get(&inp.id).map(|l| audio::StripSrc::Buf(l.buf.clone()))),
+                    .or_else(|| self.loopbacks.get(&inp.id).map(|l| audio::StripSrc::Buf(l.buf.clone())))
+                    .or_else(|| self.asio_in.get(&inp.id).map(|a| audio::StripSrc::Buf(a.1.clone()))),
                 SourceKind::Web { .. } => self.web_pages.get(&inp.id).map(|w| audio::StripSrc::Buf(w.2.clone())),
                 SourceKind::Guest { slot } => Some(audio::StripSrc::Buf(self.guest_shared.slots[((*slot).clamp(1, 4) - 1) as usize].audio.clone())),
                 _ => None,

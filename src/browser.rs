@@ -119,6 +119,18 @@ fn frame_in(b: &[u8]) -> Result<Option<(u8, bool, usize, usize)>, String> {
     Ok((b.len() >= end).then_some((b[0] & 15, b[0] & 0x80 != 0, start, end)))
 }
 
+pub fn base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(b.len() / 3 * 4 + 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            s.push(if k <= c.len() { A[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' });
+        }
+    }
+    s
+}
+
 pub fn unbase64(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len() / 4 * 3);
     let (mut n, mut k) = (0u32, 0);
@@ -388,6 +400,9 @@ mod tests {
     #[test]
     fn frames_and_base64() {
         assert_eq!(unbase64("SGFsbG8gV2VsdA=="), b"Hallo Welt");
+        for (a, b) in [("", ""), ("a", "YQ=="), ("ab", "YWI="), ("abc", "YWJj")] {
+            assert_eq!(base64(a.as_bytes()), b);
+        }
         assert_eq!(frame_in(&[0x81, 2, b'a', b'b', 9]).unwrap(), Some((1, true, 2, 4)));
         assert_eq!(frame_in(&[0x81, 126, 0]).unwrap(), None);
         let mut big = vec![0x02, 126, 1, 0];

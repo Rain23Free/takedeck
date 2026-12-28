@@ -119,7 +119,8 @@ impl MixerApp {
         }
         self.audio_outs.complete();
         self.settings.bus_devices.resize(audio::N_BUS, String::new());
-        let devices = self.audio.outputs.lock().unwrap().clone();
+        let mut devices = self.audio.outputs.lock().unwrap().clone();
+        devices.extend(crate::asio::names(false));
         let mut open = true;
         let mut fx: Option<usize> = None;
         let mut save = false;

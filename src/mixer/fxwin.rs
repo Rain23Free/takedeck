@@ -3,7 +3,184 @@
 use super::*;
 use egui::Align2;
 
+/// Choosing a new VST3 effect.
+#[derive(Default)]
+pub(crate) struct VstPick {
+    /// Files found on this computer; None = not looked yet.
+    files: Option<Vec<(String, String)>>,
+    /// The file being read and where its effects will go.
+    asked: Option<(FxTarget, String, std::sync::mpsc::Receiver<Result<Vec<(String, String)>, String>>)>,
+    /// A file with several effects: which one?
+    many: Option<(FxTarget, String, Vec<(String, String)>)>,
+    error: String,
+}
+
+impl VstPick {
+    fn ask(&mut self, target: FxTarget, file: String) {
+        let (tx, rx) = channel();
+        let f = file.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::vst::classes(&f));
+        });
+        self.error.clear();
+        self.many = None;
+        self.asked = Some((target, file, rx));
+    }
+
+    fn add(cfg: &mut sources::FxCfg, file: &str, (class, name): &(String, String)) {
+        cfg.vst.push(crate::vst::VstCfg { uid: crate::vst::new_uid(), file: file.into(), class: class.clone(), name: name.clone(), ..Default::default() });
+    }
+
+    /// The list of VST3 effects of a channel.
+    fn ui(&mut self, ui: &mut egui::Ui, target: FxTarget, title: &str, cfg: &mut sources::FxCfg) {
+        let small = |t: &str| RichText::new(t).small().color(Color32::from_gray(160));
+        ui.label(RichText::new("VST3-Effekte anderer Hersteller").strong());
+        let (mut remove, mut swap) = (None, None);
+        let len = cfg.vst.len();
+        for (i, v) in cfg.vst.iter_mut().enumerate() {
+            let host = crate::vst::get(v.uid);
+            let info = host.as_ref().map(|h| h.info()).unwrap_or_default();
+            Frame::new().fill(card()).corner_radius(6).inner_margin(Margin::same(6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut v.on, "").on_hover_text("Effekt an oder aus");
+                    ui.add_sized([190.0, 20.0], egui::Label::new(RichText::new(&v.name).strong()).truncate()).on_hover_text(&v.file);
+                    if !info.ready && info.error.is_empty() {
+                        ui.add(egui::Spinner::new());
+                        ui.label("wird geladen …");
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    } else if info.ready && info.view {
+                        if ui.button("Einstellen …").on_hover_text("Öffnet das eigene Fenster des Effekts").clicked() {
+                            if let Some(h) = &host {
+                                h.show(&format!("{} – {title}", v.name));
+                            }
+                        }
+                    }
+                    if info.latency > 0 {
+                        ui.label(small(&format!("{:.0} ms", info.latency as f32 / 48.0))).on_hover_text("Um so viel später kommt der Ton durch diesen Effekt");
+                    }
+                    if i > 0 && ui.small_button("⬆").on_hover_text("Früher anwenden").clicked() {
+                        swap = Some((i, i - 1));
+                    }
+                    if i + 1 < len && ui.small_button("⬇").on_hover_text("Später anwenden").clicked() {
+                        swap = Some((i, i + 1));
+                    }
+                    if ui.small_button("✖").on_hover_text("Effekt entfernen").clicked() {
+                        remove = Some(i);
+                    }
+                });
+                if !info.error.is_empty() {
+                    ui.colored_label(Color32::from_rgb(240, 130, 130), &info.error);
+                }
+                // without a window of its own: its settings as sliders
+                if let (true, false, Some(h)) = (info.ready, info.view, &host) {
+                    egui::ScrollArea::vertical().id_salt(("vstp", v.uid)).max_height(150.0).show(ui, |ui| {
+                        for p in &info.params {
+                            ui.horizontal(|ui| {
+                                ui.add_sized([130.0, 18.0], egui::Label::new(&p.name).truncate());
+                                let mut x = p.value;
+                                if ui.add(egui::Slider::new(&mut x, 0.0..=1.0).show_value(false)).changed() {
+                                    h.set_param(p.id, x);
+                                }
+                                ui.label(&p.text);
+                            });
+                        }
+                        if info.params.is_empty() {
+                            ui.label(small("Dieser Effekt hat nichts einzustellen."));
+                        }
+                    });
+                }
+            });
+        }
+        if let Some(i) = remove {
+            cfg.vst.remove(i);
+        }
+        if let Some((a, b)) = swap {
+            cfg.vst.swap(a, b);
+        }
+        // answer about a chosen file
+        let answer = self.asked.as_ref().filter(|a| a.0 == target).and_then(|a| a.2.try_recv().ok());
+        if let (Some(r), Some((_, file, _))) = (answer, self.asked.as_ref().map(|a| (a.0, a.1.clone(), ()))) {
+            self.asked = None;
+            match r {
+                Ok(l) if l.len() == 1 => Self::add(cfg, &file, &l[0]),
+                Ok(l) => self.many = Some((target, file, l)),
+                Err(e) => self.error = e,
+            }
+        }
+        let mut choose = false;
+        ui.horizontal(|ui| {
+            let busy = self.asked.is_some();
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.menu_button("+ VST3-Effekt hinzufügen", |ui| {
+                    let files = self.files.get_or_insert_with(crate::vst::find).clone();
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (name, path) in &files {
+                            if ui.button(name).on_hover_text(path).clicked() {
+                                self.ask(target, path.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                    if files.is_empty() {
+                        ui.label("Auf diesem Rechner sind keine VST3-Effekte installiert.");
+                        ui.label(small("Üblicher Ordner: C:\\Program Files\\Common Files\\VST3"));
+                    }
+                    ui.separator();
+                    if ui.button("Datei wählen …").clicked() {
+                        choose = true;
+                        ui.close();
+                    }
+                    if ui.button("Neu suchen").on_hover_text("Nach der Installation neuer Effekte").clicked() {
+                        self.files = Some(crate::vst::find());
+                    }
+                });
+            });
+            if busy {
+                ui.add(egui::Spinner::new());
+                ui.label("Der Effekt wird geöffnet …");
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        });
+        if let Some(p) = crate::files::file("vst", choose, "VST3-Effekt wählen", ("VST3-Effekte", &["vst3"])) {
+            self.ask(target, p.to_string_lossy().into());
+        }
+        if let Some((t, file, l)) = self.many.take() {
+            let mut keep = t == target;
+            if keep {
+                ui.label("Diese Datei enthält mehrere Effekte – welcher soll es sein?");
+                egui::ScrollArea::vertical().id_salt("vstmany").max_height(160.0).show(ui, |ui| {
+                    for e in &l {
+                        if ui.button(&e.1).clicked() {
+                            Self::add(cfg, &file, e);
+                            keep = false;
+                        }
+                    }
+                });
+                if ui.button("Abbrechen").clicked() {
+                    keep = false;
+                }
+            }
+            if keep {
+                self.many = Some((t, file, l));
+            }
+        }
+        if !self.error.is_empty() {
+            ui.colored_label(Color32::from_rgb(240, 130, 130), &self.error);
+        }
+        ui.label(small("Jeder Effekt läuft in einem eigenen Hilfsprogramm. Stürzt er ab, läuft der Ton ohne ihn weiter."));
+    }
+}
+
 impl MixerApp {
+    /// Keeps exactly the chosen VST3 effects running and saves their settings.
+    pub(super) fn sync_vst(&mut self) {
+        if self.still() {
+            return;
+        }
+        let ins = self.inputs.iter_mut().flat_map(|i| i.vst.iter_mut());
+        crate::vst::sync(ins.chain(self.audio_outs.fx.iter_mut().flat_map(|f| f.vst.iter_mut())));
+    }
+
     /// Sound processing of one source or output, in six tabs, with a level meter.
     pub(super) fn ui_fx_window(&mut self, ctx: &egui::Context) {
         let Some(target) = self.fx_window else {
@@ -31,6 +208,7 @@ impl MixerApp {
         let mut post = self.settings.headphones_post;
         let mut mon = self.settings.monitor_volume;
         let tab = &mut self.fx_tab;
+        let pick = &mut self.vst_pick;
         let bus_dev = match target {
             FxTarget::Out(k) if k >= 1 => Some(self.settings.bus_devices.get(k - 1).cloned().unwrap_or_default()),
             _ => None,
@@ -61,7 +239,7 @@ impl MixerApp {
                         ui.horizontal_wrapped(|ui| {
                             for (k, n) in ["Allgemein", "Effekte", "Klang (EQ)", "Kompressor", "Lärmunterdrückung", "Rauschsperre"].iter().enumerate() {
                                 let on = match k {
-                                    1 => !cfg.plugins.is_empty(),
+                                    1 => !cfg.plugins.is_empty() || !cfg.vst.is_empty(),
                                     2 => cfg.eq.iter().any(|e| e.abs() > 0.05),
                                     3 => cfg.comp_on,
                                     4 => cfg.denoise,
@@ -157,6 +335,9 @@ impl MixerApp {
                                         }
                                     }
                                 });
+                                ui.add_space(6.0);
+                                ui.separator();
+                                pick.ui(ui, target, &title, &mut cfg);
                             }
                             2 => {
                                 ui.horizontal(|ui| {

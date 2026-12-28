@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod asio;
 mod audio;
 mod convert;
 mod datasrc;
@@ -23,6 +24,7 @@ mod vcam;
 mod files;
 mod pool;
 mod tie;
+mod vst;
 mod warp;
 mod web;
 
@@ -31,8 +33,31 @@ use std::path::PathBuf;
 #[global_allocator]
 static MEMORY: pool::Pool = pool::Pool::new();
 
+/// TakeDeck starts itself once more for drivers of other makers, so that their crashes stay outside.
+fn helper(args: &[String]) -> bool {
+    match (args.first().map(|a| a.as_str()), args.get(1)) {
+        (Some("--asio"), Some(name)) => asio::host(name, false),
+        (Some("--asio-info"), Some(name)) => asio::host(name, true),
+        (Some("--vst"), Some(file)) => vst::host(file, Some(args.get(2).map_or("", |c| c.as_str()))),
+        (Some("--vst-list"), Some(file)) => vst::host(file, None),
+        _ => return false,
+    }
+    true
+}
+
+/// Lets the test program play the helper as well (see `tie::own_exe`).
+#[test]
+#[ignore]
+fn helper_program() {
+    let Ok(a) = std::env::var("TAKEDECK_HELPER") else { return };
+    helper(&a.split('\u{1}').map(String::from).collect::<Vec<_>>());
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if helper(&args[1..]) {
+        return Ok(());
+    }
     let mut screenshot: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
