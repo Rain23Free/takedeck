@@ -233,12 +233,15 @@ impl MixerApp {
                 true
             }
             SourceKind::Replay { .. } => {
-                let busy = self.replay_run.is_some();
+                let busy = self.replays.running();
                 if ui.add_enabled(!busy, pill_button("⟲ Wiederholung zeigen", RED)).clicked() {
                     self.start_replay(Some(id));
                 }
                 if busy {
                     ui.add(egui::Spinner::new());
+                }
+                if ui.add(pill_button("Szenen …", BTN)).on_hover_text("Szenen markieren, Blickwinkel und Tempo wählen").clicked() {
+                    self.replays.show = true;
                 }
                 true
             }

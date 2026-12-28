@@ -31,7 +31,15 @@ pub enum SourceKind {
         looping: bool,
     },
     /// Real camera or capture device.
-    Device { name: String },
+    Device {
+        name: String,
+        /// Picture size and frame rate ("" = what the device offers by itself).
+        #[serde(default)]
+        mode: String,
+        /// Sound input that belongs to it ("" = none).
+        #[serde(default)]
+        audio: String,
+    },
     /// Microphone or other sound input (sound only).
     AudioIn { name: String },
     /// The computer's screen (whole desktop).
@@ -299,6 +307,12 @@ pub struct Look {
     pub key: bool,
     pub key_color: [u8; 3],
     pub key_amount: f32,
+    /// Soft edge and removal of coloured light on the person.
+    pub key_soft: f32,
+    pub key_spill: f32,
+    /// Colour table (.cube file) and its strength.
+    pub lut: String,
+    pub lut_amount: f32,
     /// Luma key: make dark parts transparent (e.g. graphics on black).
     #[serde(default)]
     pub luma: bool,
@@ -318,38 +332,32 @@ pub struct Look {
 
 impl Default for Look {
     fn default() -> Self {
-        Look { zoom: 1.0, x: 0.0, y: 0.0, crop: [0.0; 4], brightness: 0.0, contrast: 1.0, saturation: 1.0, key: false, key_color: [0, 177, 64], key_amount: 0.3, luma: false, luma_amount: 0.1, gamma: 1.0, hue: 0.0, sharpen: 0.0, balance: [[0.0; 3]; 3], rotate: 0.0, flip_h: false, flip_v: false }
+        Look { zoom: 1.0, x: 0.0, y: 0.0, crop: [0.0; 4], brightness: 0.0, contrast: 1.0, saturation: 1.0, key: false, key_color: [0, 177, 64], key_amount: 0.3, key_soft: 0.08, key_spill: 0.5, lut: String::new(), lut_amount: 1.0, luma: false, luma_amount: 0.1, gamma: 1.0, hue: 0.0, sharpen: 0.0, balance: [[0.0; 3]; 3], rotate: 0.0, flip_h: false, flip_v: false }
     }
 }
 
 impl Look {
-    /// ffmpeg picture filters for colour correction and green screen ("" = none).
-    pub fn filters(&self) -> String {
-        let mut f = Vec::new();
-        if self.brightness != 0.0 || self.contrast != 1.0 || self.saturation != 1.0 || (self.gamma - 1.0).abs() > 0.001 {
-            f.push(format!("eq=brightness={:.3}:contrast={:.3}:saturation={:.3}:gamma={:.3}", self.brightness, self.contrast, self.saturation, self.gamma.clamp(0.1, 10.0)));
-        }
-        if self.hue.abs() > 0.05 {
-            f.push(format!("hue=h={:.1}", self.hue));
-        }
-        if self.balance.iter().flatten().any(|v| v.abs() > 0.001) {
-            let b = self.balance;
-            f.push(format!(
-                "colorbalance=rs={:.3}:gs={:.3}:bs={:.3}:rm={:.3}:gm={:.3}:bm={:.3}:rh={:.3}:gh={:.3}:bh={:.3}",
-                b[0][0], b[0][1], b[0][2], b[1][0], b[1][1], b[1][2], b[2][0], b[2][1], b[2][2]
-            ));
-        }
-        if self.sharpen > 0.01 {
-            f.push(format!("unsharp=5:5:{:.2}:5:5:0", self.sharpen.min(3.0)));
-        }
-        if self.key {
-            let [r, g, b] = self.key_color;
-            f.push(format!("format=rgba,colorkey=0x{r:02X}{g:02X}{b:02X}:{:.3}:0.08", self.key_amount.clamp(0.01, 0.9)));
-        }
-        if self.luma {
-            f.push(format!("format=rgba,lumakey=threshold=0:tolerance={:.3}:softness=0.05", self.luma_amount.clamp(0.01, 0.6)));
-        }
-        f.join(",")
+    /// Colour correction, key and LUT for the graphics card (None = picture unchanged).
+    pub fn gpu(&self) -> Option<eframe::egui_glow::takedeck::Look> {
+        let lut = if self.lut.is_empty() || self.lut_amount <= 0.001 { 0 } else { crate::lut::id_of(&self.lut) };
+        let l = eframe::egui_glow::takedeck::Look {
+            brightness: self.brightness,
+            contrast: self.contrast,
+            saturation: self.saturation,
+            gamma: self.gamma.clamp(0.1, 10.0),
+            hue: self.hue,
+            sharpen: self.sharpen.clamp(0.0, 3.0),
+            balance: self.balance,
+            key: self.key.then(|| self.key_color.map(|c| c as f32 / 255.0)),
+            key_amount: self.key_amount.clamp(0.01, 0.9),
+            key_soft: self.key_soft.clamp(0.0, 0.5),
+            key_spill: self.key_spill.clamp(0.0, 1.0),
+            luma: if self.luma { self.luma_amount.clamp(0.01, 0.6) } else { 0.0 },
+            lut,
+            lut_amount: self.lut_amount.clamp(0.0, 1.0),
+        };
+        let plain = eframe::egui_glow::takedeck::Look { key_amount: l.key_amount, key_soft: l.key_soft, key_spill: l.key_spill, lut_amount: l.lut_amount, ..Default::default() };
+        (l != plain).then_some(l)
     }
 }
 
@@ -389,7 +397,7 @@ impl SourceKind {
         }
     }
     pub fn has_audio(&self) -> bool {
-        matches!(self, SourceKind::Video { .. } | SourceKind::AudioIn { .. } | SourceKind::Bars | SourceKind::Stream { .. } | SourceKind::List { .. } | SourceKind::Net { .. } | SourceKind::Guest { .. })
+        matches!(self, SourceKind::Device { audio, .. } if !audio.is_empty()) || matches!(self, SourceKind::Replay { .. } | SourceKind::Video { .. } | SourceKind::AudioIn { .. } | SourceKind::Bars | SourceKind::Stream { .. } | SourceKind::List { .. } | SourceKind::Net { .. } | SourceKind::Guest { .. })
     }
     /// Sources with see-through parts (good for overlays).
     pub fn is_transparent(&self) -> bool {
@@ -1343,17 +1351,6 @@ mod tests {
         // older saved looks get neutral new values
         let old: Look = serde_json::from_str(r#"{"zoom":1.0,"brightness":0.1}"#).unwrap();
         assert_eq!((old.gamma, old.hue, old.sharpen, old.rotate, old.flip_h), (1.0, 0.0, 0.0, 0.0, false));
-        // the colour filters are accepted by ffmpeg
-        let lk = Look { gamma: 1.4, hue: 30.0, sharpen: 0.8, balance: [[0.1, 0.0, -0.1], [0.0, 0.05, 0.0], [-0.05, 0.0, 0.1]], key: true, ..Look::default() };
-        let f = lk.filters();
-        for part in ["gamma=1.400", "hue=h=30.0", "colorbalance=rs=0.100", "unsharp=5:5:0.80"] {
-            assert!(f.contains(part), "{f}");
-        }
-        let out = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=5", "-frames:v", "3", "-vf", &format!("scale=960:540:force_original_aspect_ratio=increase,crop=960:540,{f}"), "-f", "null", "-"])
-            .output()
-            .expect("ffmpeg");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         // turning: a wide bar turned by 90° stands upright, mirrored it swaps sides
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -1404,12 +1401,13 @@ mod tests {
     #[test]
     fn look_filters() {
         let mut l = Look::default();
-        assert_eq!(l.filters(), "");
+        assert!(l.gpu().is_none());
         l.key = true;
         l.key_color = [0, 255, 0];
-        assert!(l.filters().contains("colorkey=0x00FF00"));
+        assert_eq!(l.gpu().unwrap().key, Some([0.0, 1.0, 0.0]));
+        l.key = false;
         l.brightness = 0.1;
-        assert!(l.filters().starts_with("eq=brightness=0.100"));
+        assert_eq!(l.gpu().unwrap().brightness, 0.1);
         assert!(is_sound_file("C:/x/Lied.MP3") && !is_sound_file("film.mp4"));
     }
 }

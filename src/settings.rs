@@ -35,7 +35,9 @@ pub const INPUT_SIZES: [(&str, f32); 4] = [
 ];
 pub const DISPLAYS: [&str; 4] = ["Normales Fenster", "Vollbild auf Bildschirm 1", "Vollbild auf Bildschirm 2", "Vollbild auf Bildschirm 3"];
 pub const OUT_SOURCES: [&str; 6] = ["Sendung", "Vorschau", "Sendung ohne Einblendungen", "Multiansicht 1", "Multiansicht 2", "Eine bestimmte Quelle"];
-pub const NET_KINDS: [&str; 3] = ["Sendung", "Vorschau", "Eine bestimmte Quelle"];
+pub const NET_KINDS: [&str; 5] = ["Sendung", "Vorschau", "Eine bestimmte Quelle", "Multiansicht 1", "Multiansicht 2"];
+/// Picture height sources are played with (label, lines).
+pub const FEED_SIZES: [(&str, u32); 5] = [("540p (sparsam)", 540), ("720p", 720), ("1080p (Standard)", 1080), ("1440p", 1440), ("2160p (4K)", 2160)];
 /// Own multiview arrangements (see `mv_tiles`).
 pub const MV_LAYOUTS: [&str; 8] = [
     "Vorschau + Sendung, 8 Quellen",
@@ -900,6 +902,11 @@ pub struct Settings {
     pub output_color: [u8; 3],
     pub frame_rate: usize,
     pub output_size: usize,
+    /// Replays: how long recordings are kept, go on air by themselves.
+    pub replay_minutes: u32,
+    pub replay_auto: bool,
+    /// Index into FEED_SIZES.
+    pub feed_size: usize,
     pub aspect: usize,
     pub fullscreen: [FullscreenCfg; 2],
     pub input_size: usize,
@@ -1047,6 +1054,9 @@ impl Default for Settings {
             output_color: [214, 48, 49],
             frame_rate: 0,
             output_size: 1,
+            feed_size: 2,
+            replay_minutes: 10,
+            replay_auto: true,
             aspect: 0,
             fullscreen: [FullscreenCfg::default(), FullscreenCfg::default()],
             input_size: 1,
@@ -1549,6 +1559,10 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
                 let os: Vec<&str> = OUTPUT_SIZES.iter().map(|f| f.0).collect();
                 combo(ui, "os", &mut s.output_size, &os, W);
                 ui.end_row();
+                rlabel(ui, "Auflösung der Quellen");
+                let fs: Vec<&str> = FEED_SIZES.iter().map(|f| f.0).collect();
+                combo(ui, "fsz", &mut s.feed_size, &fs, W);
+                ui.end_row();
                 rlabel(ui, "Seitenverhältnis");
                 let asp: Vec<&str> = ASPECTS.iter().map(|f| f.0).collect();
                 combo(ui, "asp", &mut s.aspect, &asp, W);
@@ -1631,7 +1645,7 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
                     let o = &mut s.outputs[i];
                     ui.label(RichText::new(format!("{}", i + 1)).strong().size(16.0));
                     ui.vertical(|ui| {
-                        if o.source > 2 {
+                        if o.source >= NET_KINDS.len() {
                             o.source = 0;
                         }
                         combo(ui, &format!("osrc{i}"), &mut o.source, &NET_KINDS, 170.0);

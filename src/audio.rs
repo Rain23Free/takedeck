@@ -38,6 +38,8 @@ pub fn push_samples(buf: &AudioBuf, s: &[f32], max_secs: f32) {
 pub enum StripSrc {
     /// Samples delivered by a player or device.
     Buf(AudioBuf),
+    /// Sound of a file: waits complete and is taken exactly in step with the pictures.
+    File(AudioBuf),
     /// 1 kHz test tone at -20 dBFS.
     Tone,
 }
@@ -658,6 +660,8 @@ fn mix_loop(params: Arc<Mutex<Params>>, levels: Arc<Mutex<Levels>>, sinks: Arc<M
     let mut produced: u64 = 0;
     let mut primed: HashMap<u32, bool> = HashMap::new();
     let mut phase: HashMap<u32, f64> = HashMap::new();
+    // files: which buffer, delay already put in, samples that came too late and are left out again
+    let mut files: HashMap<u32, (usize, usize, usize)> = HashMap::new();
     let mut fxs: HashMap<u32, FxState> = HashMap::new();
     let mut out_st: Vec<FxState> = (0..=N_BUS).map(|_| FxState::default()).collect();
     let mut lim = 1f32;
@@ -694,6 +698,31 @@ fn mix_loop(params: Arc<Mutex<Params>>, levels: Arc<Mutex<Levels>>, sinks: Arc<M
                         b[i * 2 + 1] = v;
                         *ph = (*ph + step) % std::f64::consts::TAU;
                     }
+                }
+                StripSrc::File(buf) => {
+                    let mut q = buf.lock().unwrap();
+                    let delay = (RATE as usize * 2) * s.delay_ms.min(2000) as usize / 1000;
+                    let f = files.entry(s.id).or_insert((0, 0, 0));
+                    let who = Arc::as_ptr(buf) as usize;
+                    if f.0 != who {
+                        *f = (who, 0, 0);
+                    }
+                    while f.1 < delay {
+                        q.push_front(0.0);
+                        f.1 += 1;
+                    }
+                    if f.1 > delay {
+                        f.2 += f.1 - delay;
+                        f.1 = delay;
+                    }
+                    let skip = f.2.min(q.len()) & !1;
+                    q.drain(..skip);
+                    f.2 -= skip;
+                    let have = b.len().min(q.len());
+                    for (v, x) in b.iter_mut().zip(q.drain(..have)) {
+                        *v = x;
+                    }
+                    f.2 += b.len() - have;
                 }
                 StripSrc::Buf(buf) => {
                     let mut q = buf.lock().unwrap();

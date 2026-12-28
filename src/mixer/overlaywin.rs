@@ -47,7 +47,7 @@ impl MixerApp {
         let c = self.ov_cfg(k);
         match self.ov_effect(k) {
             2 => 0.0,
-            6 => self.stingers.get(c.stinger.min(7)).and_then(|s| s.as_ref()).filter(|s| !s.frames.is_empty()).map_or(0.0, |s| s.frames.len() as f64 / s.fps),
+            6 => self.stingers.get(c.stinger.min(7)).and_then(|s| s.as_ref()).map_or(0.0, |s| s.dur),
             _ => {
                 let ms = if c.effect_ms > 0 { c.effect_ms } else { self.settings.overlay_ms };
                 ms.max(50) as f64 / 1000.0
@@ -143,6 +143,16 @@ impl MixerApp {
 
     /// Ends finished out-effects, switches channels off after their set time,
     /// and moves the stinger video of channels using it.
+    /// Number of the stinger video an overlay channel is using at the moment.
+    pub(super) fn overlay_stinger(&self) -> Option<usize> {
+        (0..8).find_map(|k| {
+            let o = self.overlays[k];
+            let d = self.ov_dur(k);
+            let busy = (o.id.is_some() && self.now - o.since < d) || o.leaving.is_some_and(|l| self.now - l.1 < d);
+            (self.ov_effect(k) == 6 && busy).then(|| self.ov_cfg(k).stinger.min(7))
+        })
+    }
+
     pub(super) fn tick_overlays(&mut self, ctx: &egui::Context) {
         let mut off = Vec::new();
         for k in 0..8 {
@@ -173,18 +183,8 @@ impl MixerApp {
             let Some(since) = [Some(o.since).filter(|_| o.id.is_some()), o.leaving.map(|l| l.1)].into_iter().flatten().find(|s| self.now - s < d) else { continue };
             let el = self.now - since;
             let n = self.ov_cfg(k).stinger.min(7);
-            let Some(st) = self.stingers.get_mut(n).and_then(|s| s.as_mut()) else { continue };
-            if st.frames.is_empty() {
-                continue;
-            }
-            let f = ((el * st.fps) as usize).min(st.frames.len() - 1);
-            if f != st.shown {
-                st.shown = f;
-                let img = st.frames[f].clone();
-                match &mut st.tex {
-                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                    None => st.tex = Some(ctx.load_texture("stinger", img, egui::TextureOptions::LINEAR)),
-                }
+            if let Some(st) = self.stingers.get_mut(n).and_then(|s| s.as_mut()) {
+                st.show(ctx, el);
             }
             break;
         }

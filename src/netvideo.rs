@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use libloading::Library;
 
 use crate::audio::{self, AudioBuf};
-use crate::media::{FrameSlot, FEED_H, FEED_W};
+use crate::media::{feed_h, feed_w, FrameSlot, PicSlot};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Proto {
@@ -429,9 +429,9 @@ pub fn find_sources(p: Proto) -> Result<Vec<String>, String> {
 
 // ------------------------------------------------------------------ pictures and sound
 
-/// Fits any picture (RGBA or BGRA, any size and stride) into the 960×540 RGBA frame (black bars).
+/// Fits any picture (RGBA or BGRA, any size and stride) into the RGBA frame of the working size (black bars).
 pub fn fit_frame(src: &[u8], w: usize, h: usize, stride: usize, bgra: bool, keep_alpha: bool) -> Vec<u8> {
-    let (fw, fh) = (FEED_W as usize, FEED_H as usize);
+    let (fw, fh) = (feed_w() as usize, feed_h() as usize);
     let mut out = vec![0u8; fw * fh * 4];
     if w == 0 || h == 0 || src.len() < stride * (h - 1) + w * 4 {
         return out;
@@ -439,24 +439,41 @@ pub fn fit_frame(src: &[u8], w: usize, h: usize, stride: usize, bgra: bool, keep
     let scale = (fw as f32 / w as f32).min(fh as f32 / h as f32);
     let (dw, dh) = (((w as f32 * scale) as usize).max(1), ((h as f32 * scale) as usize).max(1));
     let (ox, oy) = ((fw - dw.min(fw)) / 2, (fh - dh.min(fh)) / 2);
-    for y in 0..dh.min(fh) {
-        let sy = (y * h / dh).min(h - 1);
-        let row = &src[sy * stride..];
-        let o = ((oy + y) * fw + ox) * 4;
-        for x in 0..dw.min(fw) {
-            let sx = (x * w / dw).min(w - 1) * 4;
-            let px = &row[sx..sx + 4];
-            let d = &mut out[o + x * 4..o + x * 4 + 4];
-            if bgra {
-                d[0] = px[2];
-                d[1] = px[1];
-                d[2] = px[0];
-            } else {
-                d[0] = px[0];
-                d[1] = px[1];
-                d[2] = px[2];
+    let (dw, dh) = (dw.min(fw), dh.min(fh));
+    let (r, b) = if bgra { (2, 0) } else { (0, 2) };
+    if dw == w && dh == h {
+        // same size: only sort the colours
+        for y in 0..h {
+            let row = &src[y * stride..y * stride + w * 4];
+            let o = ((oy + y) * fw + ox) * 4;
+            for (d, px) in out[o..o + w * 4].chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+                d.copy_from_slice(&[px[r], px[1], px[b], if keep_alpha { px[3] } else { 255 }]);
             }
-            d[3] = if keep_alpha { px[3] } else { 255 };
+        }
+        return out;
+    }
+    // other size: mix the four neighbours (positions in 1/256 pixels)
+    let xs: Vec<(usize, usize, u32)> = (0..dw)
+        .map(|x| {
+            let p = (((x as f32 + 0.5) * w as f32 / dw as f32 - 0.5).max(0.0) * 256.0) as usize;
+            let x0 = (p >> 8).min(w - 1);
+            (x0 * 4, (x0 + 1).min(w - 1) * 4, (p & 255) as u32)
+        })
+        .collect();
+    for y in 0..dh {
+        let p = (((y as f32 + 0.5) * h as f32 / dh as f32 - 0.5).max(0.0) * 256.0) as usize;
+        let y0 = (p >> 8).min(h - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let fy = (p & 255) as u32;
+        let (ra, rb) = (&src[y0 * stride..y0 * stride + w * 4], &src[y1 * stride..y1 * stride + w * 4]);
+        let o = ((oy + y) * fw + ox) * 4;
+        for (d, &(a, c, fx)) in out[o..o + dw * 4].chunks_exact_mut(4).zip(&xs) {
+            let mix = |k: usize| -> u8 {
+                let t = ra[a + k] as u32 * (256 - fx) + ra[c + k] as u32 * fx;
+                let u = rb[a + k] as u32 * (256 - fx) + rb[c + k] as u32 * fx;
+                ((t * (256 - fy) + u * fy) >> 16) as u8
+            };
+            d.copy_from_slice(&[mix(r), mix(1), mix(b), if keep_alpha { mix(3) } else { 255 }]);
         }
     }
     out
@@ -484,6 +501,7 @@ pub fn planar_to_stereo(data: &[f32], channels: usize, samples: usize, stride_fl
 /// A network source being received: newest picture, picture counter, sound, state.
 pub struct NetRecv {
     pub slot: FrameSlot,
+    pub pic: PicSlot,
     pub seq: Arc<AtomicU64>,
     pub audio: AudioBuf,
     pub error: Arc<Mutex<Option<String>>>,
@@ -494,16 +512,17 @@ impl NetRecv {
     pub fn start(p: Proto, name: &str) -> NetRecv {
         let r = NetRecv {
             slot: Arc::new(Mutex::new(None)),
+            pic: Arc::new(Mutex::new(None)),
             seq: Arc::new(AtomicU64::new(0)),
             audio: audio::new_buf(),
             error: Arc::new(Mutex::new(Some(format!("{} wird verbunden …", p.name())))),
             stop: Arc::new(AtomicBool::new(false)),
         };
-        let (slot, seq, abuf, err, stop, name) = (r.slot.clone(), r.seq.clone(), r.audio.clone(), r.error.clone(), r.stop.clone(), name.to_string());
+        let (slot, pic, seq, abuf, err, stop, name) = (r.slot.clone(), r.pic.clone(), r.seq.clone(), r.audio.clone(), r.error.clone(), r.stop.clone(), name.to_string());
         std::thread::spawn(move || {
             let res = match p {
-                Proto::Ndi => recv_ndi(&name, &slot, &seq, &abuf, &err, &stop),
-                Proto::Omt => recv_omt(&name, &slot, &seq, &abuf, &err, &stop),
+                Proto::Ndi => recv_ndi(&name, (&slot, &pic), &seq, &abuf, &err, &stop),
+                Proto::Omt => recv_omt(&name, (&slot, &pic), &seq, &abuf, &err, &stop),
             };
             if let Err(e) = res {
                 *err.lock().unwrap() = Some(e);
@@ -519,7 +538,11 @@ impl Drop for NetRecv {
     }
 }
 
-fn got_picture(slot: &FrameSlot, seq: &AtomicU64, err: &Mutex<Option<String>>, frame: Vec<u8>) {
+fn got_picture((slot, pic): (&FrameSlot, &PicSlot), seq: &AtomicU64, err: &Mutex<Option<String>>, frame: Vec<u8>) {
+    let (w, h) = (feed_w(), feed_h());
+    if frame.len() == (w * h * 4) as usize {
+        *pic.lock().unwrap() = Some(crate::media::to_image(&frame, w, h));
+    }
     *slot.lock().unwrap() = Some(Arc::new(frame));
     seq.fetch_add(1, Ordering::Relaxed);
     let mut e = err.lock().unwrap();
@@ -528,7 +551,7 @@ fn got_picture(slot: &FrameSlot, seq: &AtomicU64, err: &Mutex<Option<String>>, f
     }
 }
 
-fn recv_ndi(name: &str, slot: &FrameSlot, seq: &AtomicU64, abuf: &AudioBuf, err: &Mutex<Option<String>>, stop: &AtomicBool) -> Result<(), String> {
+fn recv_ndi(name: &str, slot: (&FrameSlot, &PicSlot), seq: &AtomicU64, abuf: &AudioBuf, err: &Mutex<Option<String>>, stop: &AtomicBool) -> Result<(), String> {
     let l = ndi_lib()?;
     let cname = CString::new(name).map_err(|_| "ungültiger Name")?;
     let rname = CString::new("TakeDeck").unwrap();
@@ -587,7 +610,7 @@ fn recv_ndi(name: &str, slot: &FrameSlot, seq: &AtomicU64, abuf: &AudioBuf, err:
     Ok(())
 }
 
-fn recv_omt(name: &str, slot: &FrameSlot, seq: &AtomicU64, abuf: &AudioBuf, err: &Mutex<Option<String>>, stop: &AtomicBool) -> Result<(), String> {
+fn recv_omt(name: &str, slot: (&FrameSlot, &PicSlot), seq: &AtomicU64, abuf: &AudioBuf, err: &Mutex<Option<String>>, stop: &AtomicBool) -> Result<(), String> {
     let l = omt_lib()?;
     let cname = CString::new(name).map_err(|_| "ungültiger Name")?;
     // SAFETY: calls follow libomt.h; frame data is copied before the next receive call.
@@ -848,9 +871,12 @@ fn send_omt(name: &str, w: u32, h: u32, fps: f32, slot: &FrameSlot, sound: &Rece
 /// Seven-segment pattern of the digits 0-9 (bits: top, top right, bottom right, bottom, bottom left, top left, middle).
 const SEGMENTS: [u8; 10] = [0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F];
 
-/// A clock picture (FEED_W x FEED_H RGBA): big time "HH:MM:SS" and a thin seconds bar.
+pub const CLOCK_W: u32 = 960;
+pub const CLOCK_H: u32 = 540;
+
+/// A clock picture (960 x 540 RGBA): big time "HH:MM:SS" and a thin seconds bar.
 pub fn clock_frame(time: &str, secs_frac: f32) -> Vec<u8> {
-    let (w, h) = (FEED_W as usize, FEED_H as usize);
+    let (w, h) = (CLOCK_W as usize, CLOCK_H as usize);
     let mut px = vec![0u8; w * h * 4];
     for p in px.chunks_exact_mut(4) {
         p.copy_from_slice(&[14, 16, 24, 255]);
@@ -940,11 +966,11 @@ mod tests {
 
     #[test]
     fn frames_fit_and_colours_swap() {
-        // 4×2 BGRA picture, pure blue → RGBA blue, letterboxed into 960×540
+        // 4×2 BGRA picture, pure blue → RGBA blue, letterboxed into the working size
         let src: Vec<u8> = [255u8, 0, 0, 255].repeat(8);
         let out = fit_frame(&src, 4, 2, 16, true, false);
-        assert_eq!(out.len(), (FEED_W * FEED_H * 4) as usize);
-        let mid = ((270 * FEED_W + 480) * 4) as usize;
+        assert_eq!(out.len(), (feed_w() * feed_h() * 4) as usize);
+        let mid = ((feed_h() / 2 * feed_w() + feed_w() / 2) * 4) as usize;
         assert_eq!(&out[mid..mid + 4], &[0, 0, 255, 255]);
         // 4:2 into 16:9 → bars at top and bottom
         assert_eq!(&out[0..4], &[0, 0, 0, 0]);
@@ -953,7 +979,7 @@ mod tests {
     #[test]
     fn clock_picture() {
         let f = clock_frame("12:34:56", 0.5);
-        assert_eq!(f.len(), (FEED_W * FEED_H * 4) as usize);
+        assert_eq!(f.len(), (CLOCK_W * CLOCK_H * 4) as usize);
         let lit = f.chunks_exact(4).filter(|p| p[0] == 255 && p[1] == 214).count();
         assert!(lit > 20_000, "{lit}");
         // "8" lights more segments than "1"
@@ -992,7 +1018,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         let frame = r.slot.lock().unwrap().clone().expect("kein Bild empfangen");
-        let mid = ((270 * FEED_W + 480) * 4) as usize;
+        let mid = ((feed_h() / 2 * feed_w() + feed_w() / 2) * 4) as usize;
         let px = &frame[mid..mid + 3];
         assert!(px[0] > 150 && px[1] < 80 && px[2] < 80, "Farbe {px:?}");
         drop(r);

@@ -8,6 +8,7 @@ mod fxwin;
 mod streamwin;
 mod multirec;
 mod playlistwin;
+mod replaywin;
 mod tools;
 mod convwin;
 mod datawin;
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::audio;
 use crate::web;
-use crate::media::{self, AudioFeed, Capture, Encoder, Feed};
+use crate::media::{self, AudioFeed, Encoder, Feed, Stinger};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use egui::{pos2, vec2, Color32, FontId, Frame, Key, Margin, Painter, Rect, RichText, Sense, Stroke, UiBuilder};
@@ -196,6 +197,8 @@ struct Project {
     playlist_sel: usize,
     #[serde(default)]
     data_sources: Vec<crate::datasrc::DataSource>,
+    #[serde(default)]
+    replay_cams: Vec<u32>,
 }
 
 /// Whose sound settings the sound window shows.
@@ -349,12 +352,14 @@ pub struct MixerApp {
     prev_rec: bool,
     prev_live: bool,
     last_autosave: f64,
+    /// Running time of the program; `now` is its value for the current drawing.
+    clock: std::time::Instant,
     now: f64,
     dt: f32,
     img_tx: Sender<(u32, Result<egui::ColorImage, String>)>,
     img_rx: Receiver<(u32, Result<egui::ColorImage, String>)>,
     want_snapshot: bool,
-    snapshot_rect: Option<Rect>,
+    test_photo: bool,
     snapshot_wait: Option<f64>,
     saving: Option<Receiver<Result<PathBuf, String>>>,
     toast: Option<(String, f64)>,
@@ -371,9 +376,9 @@ pub struct MixerApp {
     shot_requested: bool,
     // real video via ffmpeg
     feeds: HashMap<u32, Feed>,
-    feed_seen: HashMap<u32, u64>,
+    /// Since when a live source is gone.
+    feed_seen: HashMap<u32, f64>,
     feed_failed: HashSet<u32>,
-    capture: Option<Capture>,
     rec_enc: Option<Encoder>,
     /// Second recording (own settings) and sound-only recording.
     rec_enc2: Option<Encoder>,
@@ -395,9 +400,6 @@ pub struct MixerApp {
     mc_off: Vec<OffKey>,
     mc_msgs: (Sender<String>, Receiver<String>),
     finishing: Vec<(String, Encoder)>,
-    last_capture: f64,
-    capture_main: bool,
-    capture_out: bool,
     cam_rx: Option<Receiver<DeviceList>>,
     cam_list: Option<DeviceList>,
     show_devices: bool,
@@ -409,10 +411,10 @@ pub struct MixerApp {
     dur_tx: Sender<(u32, Option<f64>)>,
     dur_rx: Receiver<(u32, Option<f64>)>,
     // replay (slow motion of the last seconds)
-    replay_cap: Option<Capture>,
-    replay_buf: Option<media::ReplayBuffer>,
-    replay_last: Option<std::sync::Arc<Vec<u8>>>,
-    replay_run: Option<ReplayRun>,
+    replays: replaywin::Replays,
+    /// Sources recorded for replays (besides the broadcast) and the angle chosen.
+    replay_cams: Vec<u32>,
+    replay_cam: u32,
     // remote control in the browser
     web: Option<web::WebServer>,
     web_state: std::sync::Arc<std::sync::Mutex<web::WebState>>,
@@ -420,7 +422,12 @@ pub struct MixerApp {
     web_rx: Receiver<String>,
     // network outputs (SRT)
     net_outs: Vec<Option<NetOut>>,
-    capture_pv: Option<Capture>,
+    /// Pictures the running recordings 1/2 take (kept even if the output size changes meanwhile).
+    rec_keys: [Option<OffKey>; 2],
+    /// Pictures of the single-source network senders.
+    net_off: Vec<OffKey>,
+    /// Picture for a snapshot being made.
+    snap_key: Option<OffKey>,
     last_warn_check: f64,
     warn_counts: (u64, u64),
     last_text_poll: f64,
@@ -441,7 +448,12 @@ pub struct MixerApp {
     ndi_was_ready: bool,
     /// Output pictures drawn away from the screen.
     off_jobs: HashMap<OffKey, media::FrameSlot>,
-    last_off: f64,
+    /// The graphics-card side of the output pictures.
+    off_targets: HashMap<OffKey, (std::sync::Arc<std::sync::Mutex<eframe::egui_glow::takedeck::OffTarget>>, Sender<eframe::egui_glow::takedeck::Shot>)>,
+    /// When the next output pictures are due.
+    next_off: f64,
+    /// When the next drawing is due (steady pace instead of the screen's).
+    next_tick: Option<std::time::Instant>,
     clock_feeds: HashMap<u32, crate::netvideo::ClockFeed>,
     /// Newest picture of each video-call guest input (FEED_W x FEED_H RGBA).
     guest_frames: HashMap<u32, media::FrameSlot>,
@@ -460,7 +472,8 @@ pub struct MixerApp {
     pub(crate) designing: Option<u32>,
     pub(crate) designer_state: crate::designer::DesignerState,
     /// Delayed sources: buffer of the source's pictures and the last shown time.
-    delay_bufs: HashMap<u32, (u32, media::ReplayBuffer, u64, f64)>,
+    /// Delayed sources: source, picture it is made from, newest picture put in, line.
+    delay_bufs: HashMap<u32, (u32, OffKey, Option<std::sync::Arc<Vec<u8>>>, media::DelayLine)>,
     /// Presentations being turned into pictures.
     slide_jobs: Vec<crate::extras::SlideExport>,
     /// Diashow: pending step (+1 next, -1 previous).
@@ -472,16 +485,7 @@ pub struct MixerApp {
     midi_last: HashMap<u32, u8>,
     /// The lever on the desk was pushed all the way: now it works the other way round.
     midi_flip: bool,
-    stinger_rx: Vec<Option<Receiver<(String, Result<Vec<egui::ColorImage>, String>)>>>,
-}
-
-/// Pictures of the stinger video, decoded in advance.
-struct Stinger {
-    path: String,
-    frames: Vec<egui::ColorImage>,
-    fps: f64,
-    tex: Option<egui::TextureHandle>,
-    shown: usize,
+    stinger_rx: Vec<Option<Receiver<(String, Option<f32>)>>>,
 }
 
 /// What an output picture shows: the broadcast (with which overlays/stingers), the preview or one source.
@@ -490,17 +494,16 @@ enum OffWhat {
     Program(u16),
     Preview,
     Input(u32),
+    Multi(u8),
 }
 
 /// Rendered output picture: what, width, height, with transparency.
 type OffKey = (OffWhat, u32, u32, bool);
 
-/// Pixels from the graphics card are premultiplied: make them straight (transparency) or opaque.
-fn finish_pixels(px: &mut [u8], alpha: bool) {
+/// Pixels from the graphics card are premultiplied: make them straight.
+fn finish_pixels(px: &mut [u8]) {
     for p in px.chunks_exact_mut(4) {
-        if !alpha {
-            p[3] = 255;
-        } else if p[3] > 0 && p[3] < 255 {
+        if p[3] > 0 && p[3] < 255 {
             let a = p[3] as u32;
             for c in p.iter_mut().take(3) {
                 *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
@@ -516,13 +519,6 @@ struct NetOut {
     state: String,
 }
 
-struct ReplayRun {
-    id: u32,
-    frames: Vec<(f64, std::sync::Arc<Vec<u8>>)>,
-    pos: f64,
-    shown: usize,
-    back_to: Option<u32>,
-}
 
 /// Cameras and microphones, or why the search failed.
 type DeviceList = Result<(Vec<String>, Vec<String>), String>;
@@ -547,16 +543,17 @@ impl MixerApp {
             probing: HashSet::new(),
             dur_tx,
             dur_rx,
-            replay_cap: None,
-            replay_buf: None,
-            replay_last: None,
-            replay_run: None,
+            replays: Default::default(),
+            replay_cams: Vec::new(),
+            replay_cam: 0,
             web: None,
             web_state: Default::default(),
             web_tx,
             web_rx,
             net_outs: Vec::new(),
-            capture_pv: None,
+            rec_keys: [None; 2],
+            net_off: Vec::new(),
+            snap_key: None,
             last_warn_check: 0.0,
             warn_counts: (0, 0),
             last_text_poll: 0.0,
@@ -573,7 +570,9 @@ impl MixerApp {
             ndi_install_tried: false,
             ndi_was_ready: false,
             off_jobs: HashMap::new(),
-            last_off: 0.0,
+            off_targets: HashMap::new(),
+            next_off: 0.0,
+            next_tick: None,
             clock_feeds: HashMap::new(),
             guest_frames: HashMap::new(),
             rec_relays: [None, None],
@@ -658,12 +657,13 @@ impl MixerApp {
             prev_rec: false,
             prev_live: false,
             last_autosave: 0.0,
+            clock: std::time::Instant::now(),
             now: 0.0,
             dt: 1.0 / 60.0,
             img_tx,
             img_rx,
             want_snapshot: false,
-            snapshot_rect: None,
+            test_photo: false,
             snapshot_wait: None,
             saving: None,
             toast: None,
@@ -679,7 +679,6 @@ impl MixerApp {
             feeds: HashMap::new(),
             feed_seen: HashMap::new(),
             feed_failed: HashSet::new(),
-            capture: None,
             rec_enc: None,
             rec_enc2: None,
             wav_rec: None,
@@ -697,9 +696,6 @@ impl MixerApp {
             mc_off: Vec::new(),
             mc_msgs: channel(),
             finishing: Vec::new(),
-            last_capture: 0.0,
-            capture_main: false,
-            capture_out: false,
             cam_rx: None,
             cam_list: None,
             show_devices: false,
@@ -1108,7 +1104,7 @@ impl MixerApp {
     }
 
     fn add_device(&mut self, name: &str) {
-        let i = self.new_input(name, SourceKind::Device { name: name.to_string() });
+        let i = self.new_input(name, SourceKind::Device { name: name.to_string(), mode: String::new(), audio: String::new() });
         let id = self.add(i);
         self.preview = Some(id);
     }
@@ -1157,10 +1153,10 @@ impl MixerApp {
         i.pos_start = i.position(now);
         i.pos_since = None;
         i.paused = true;
-        self.stop_feed(id);
     }
 
     fn video_play(&mut self, id: u32) {
+        let over = self.feeds.get(&id).is_some_and(|f| f.ended());
         if let Some(i) = self.inputs.iter_mut().find(|i| i.id == id) {
             if let Some(d) = i.duration {
                 if i.pos_start >= d - 0.1 {
@@ -1168,6 +1164,10 @@ impl MixerApp {
                 }
             }
             i.paused = false;
+        }
+        if over {
+            // played to the end: a new player from the beginning
+            self.stop_feed(id);
         }
     }
 
@@ -1343,50 +1343,38 @@ impl MixerApp {
     fn sync_stinger(&mut self, ctx: &egui::Context) {
         for k in 0..8 {
             let path = self.settings.stingers.get(k).map(|s| s.path.trim().to_string()).unwrap_or_default();
-            let loaded = self.stingers[k].as_ref().map(|s| s.path.clone());
-            let loading = self.stinger_rx[k].is_some();
-            if !path.is_empty() && loaded.as_deref() != Some(path.as_str()) && !loading && !self.still() {
-                let (tx, rx) = channel();
-                let ff = self.ffmpeg();
-                let p2 = path.clone();
-                std::thread::spawn(move || {
-                    let r = media::decode_all(&ff, &p2, 25.0, 10.0);
-                    let _ = tx.send((p2, r));
-                });
-                self.stinger_rx[k] = Some(rx);
-            }
             if path.is_empty() {
                 self.stingers[k] = None;
             }
-            if let Some(rx) = &self.stinger_rx[k] {
-                if let Ok((p, r)) = rx.try_recv() {
-                    self.stinger_rx[k] = None;
-                    match r {
-                        Ok(frames) => self.stingers[k] = Some(Stinger { path: p, frames, fps: 25.0, tex: None, shown: usize::MAX }),
-                        Err(e) => {
-                            self.stingers[k] = Some(Stinger { path: p, frames: Vec::new(), fps: 25.0, tex: None, shown: usize::MAX });
-                            self.say(format!("Stinger {}: {e}", k + 1));
-                        }
-                    }
+            let loaded = self.stingers[k].as_ref().map(|s| s.path.clone());
+            if !path.is_empty() && loaded.as_deref() != Some(path.as_str()) && self.stinger_rx[k].is_none() && !self.still() {
+                let (tx, rx) = channel();
+                let ff = self.ffmpeg();
+                std::thread::spawn(move || {
+                    let d = media::probe_duration(&ff, &path);
+                    let _ = tx.send((path, d.map(|d| d as f32)));
+                });
+                self.stinger_rx[k] = Some(rx);
+            }
+            if let Some((p, d)) = self.stinger_rx[k].as_ref().and_then(|rx| rx.try_recv().ok()) {
+                self.stinger_rx[k] = None;
+                if d.is_none() {
+                    self.say(format!("Stinger {}: Das Video lässt sich nicht lesen. Bitte eine andere Datei wählen (Einstellungen → Bedienung).", k + 1));
                 }
+                let fps = self.fps() as f64;
+                self.stingers[k] = Some(Stinger::new(&self.ffmpeg(), &p, fps, d.unwrap_or(0.0) as f64));
             }
         }
-        let Some(a) = &self.auto else { return };
-        if a.kind != TransKind::Stinger {
-            return;
+        let running = self.auto.as_ref().filter(|a| a.kind == TransKind::Stinger).map(|a| (a.stinger, self.now - a.start));
+        if let Some((k, t)) = running {
+            if let Some(st) = self.stingers.get_mut(k).and_then(|s| s.as_mut()) {
+                st.show(ctx, t);
+            }
         }
-        let elapsed = self.now - a.start;
-        let Some(st) = self.stingers.get_mut(a.stinger).and_then(|s| s.as_mut()) else { return };
-        if st.frames.is_empty() {
-            return;
-        }
-        let k = ((elapsed * st.fps) as usize).min(st.frames.len() - 1);
-        if k != st.shown {
-            st.shown = k;
-            let img = st.frames[k].clone();
-            match &mut st.tex {
-                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                None => st.tex = Some(ctx.load_texture("stinger", img, egui::TextureOptions::LINEAR)),
+        let overlay = self.overlay_stinger();
+        for (k, st) in self.stingers.iter_mut().enumerate() {
+            if let Some(st) = st.as_mut().filter(|_| running.is_none_or(|r| r.0 != k) && overlay != Some(k)) {
+                st.rest();
             }
         }
     }
@@ -1394,86 +1382,6 @@ impl MixerApp {
     /// Picture filters a player gets (interlace removal + the source's own look).
     fn feed_filters(&self, i: &Input) -> String {
         filters_for(i, &self.settings)
-    }
-
-    /// Keeps recording the broadcast while a replay source exists; plays replays.
-    fn sync_replay(&mut self, ctx: &egui::Context) {
-        let has = !self.still() && self.inputs.iter().any(|i| matches!(i.kind, SourceKind::Replay { .. }));
-        if !has {
-            self.replay_cap = None;
-            self.replay_buf = None;
-            self.replay_run = None;
-            return;
-        }
-        if self.replay_cap.is_none() {
-            let w = 640;
-            let h = ((w as f32 / self.settings.aspect()) / 2.0).round() as u32 * 2;
-            self.replay_cap = Some(Capture::new(w, h));
-            self.replay_buf = Some(media::ReplayBuffer::new(w, h, 30.0));
-        }
-        if let (Some(c), Some(b)) = (&self.replay_cap, &self.replay_buf) {
-            let cur = c.slot.lock().unwrap().clone();
-            if let Some(f) = cur {
-                if !self.replay_last.as_ref().is_some_and(|l| std::sync::Arc::ptr_eq(l, &f)) {
-                    self.replay_last = Some(f.clone());
-                    b.push(self.now, f);
-                }
-            }
-        }
-        let Some(run) = &mut self.replay_run else { return };
-        let speed = self.inputs.iter().find(|i| i.id == run.id).map_or(0.5, |i| match i.kind {
-            SourceKind::Replay { speed, .. } => speed.clamp(0.05, 1.0) as f64,
-            _ => 0.5,
-        });
-        run.pos += self.dt as f64 * speed;
-        let t0 = run.frames[0].0;
-        let target = t0 + run.pos;
-        let idx = run.frames.iter().rposition(|f| f.0 <= target).unwrap_or(0);
-        if idx != run.shown {
-            run.shown = idx;
-            if let Some(img) = media::decode_jpeg(&run.frames[idx].1) {
-                let id = run.id;
-                if let Some(i) = self.inputs.iter_mut().find(|i| i.id == id) {
-                    match &mut i.texture {
-                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                        None => i.texture = Some(ctx.load_texture(format!("replay{id}"), img, egui::TextureOptions::LINEAR)),
-                    }
-                }
-            }
-        }
-        if target >= run.frames.last().map_or(t0, |f| f.0) {
-            // replay finished: back to the source that was on air before
-            let back = run.back_to;
-            self.replay_run = None;
-            if let Some(b) = back.filter(|b| self.get(Some(*b)).is_some()) {
-                self.finish_auto(true);
-                self.preview = Some(b);
-                self.start_transition(0);
-            }
-        }
-    }
-
-    /// Show the last seconds again (slow motion) and go back afterwards.
-    fn start_replay(&mut self, id: Option<u32>) {
-        let id = id.or_else(|| self.inputs.iter().find(|i| matches!(i.kind, SourceKind::Replay { .. })).map(|i| i.id));
-        let Some(id) = id else {
-            self.say("Keine Wiederholungs-Quelle vorhanden (+ Quelle → Wiederholung).");
-            return;
-        };
-        let secs = match self.get(Some(id)).map(|i| &i.kind) {
-            Some(SourceKind::Replay { secs, .. }) => *secs as f64,
-            _ => return,
-        };
-        let frames = self.replay_buf.as_ref().map(|b| b.last(secs)).unwrap_or_default();
-        if frames.len() < 5 {
-            self.say("Wiederholung: es wurde noch nicht genug aufgezeichnet – bitte ein paar Sekunden warten.");
-            return;
-        }
-        let back_to = self.program.filter(|p| *p != id);
-        self.replay_run = Some(ReplayRun { id, frames, pos: 0.0, shown: usize::MAX, back_to });
-        self.finish_auto(true);
-        self.preview = Some(id);
-        self.start_transition(0);
     }
 
     /// Videoliste: next/previous file; title with name list: next/previous entry.
@@ -1514,46 +1422,33 @@ impl MixerApp {
             .collect();
         self.delay_bufs.retain(|id, b| wanted.iter().any(|w| w.0 == *id && w.1 == b.0));
         for (id, src, secs) in wanted {
-            let has_feed = self.source_slot(src).is_some();
-            if !has_feed {
-                let msg = if self.get(Some(src)).is_some() {
-                    "Verzögern geht mit Kameras, Videos, Bildschirm und Streams"
-                } else {
-                    "Quelle zum Verzögern wählen (⚙)"
-                };
+            if self.get(Some(src)).is_none() || src == id {
                 if let Some(i) = self.inputs.iter_mut().find(|i| i.id == id) {
-                    i.load_error = Some(msg.into());
+                    i.load_error = Some("Quelle zum Verzögern wählen (⚙)".into());
                 }
                 continue;
             }
-            let b = self.delay_bufs.entry(id).or_insert_with(|| (src, media::ReplayBuffer::new(media::FEED_W, media::FEED_H, 31.0), 0, -1.0));
-            let (fslot, fseq) = match self.feeds.get(&src) {
-                Some(f) => (f.slot.clone(), f.seq.load(Ordering::Relaxed)),
-                None => match self.net_recvs.get(&src) {
-                    Some(r) => (r.1.slot.clone(), r.1.seq.load(Ordering::Relaxed)),
-                    None => continue,
-                },
-            };
-            if fseq != b.2 {
-                b.2 = fseq;
-                if let Some(frame) = fslot.lock().unwrap().clone() {
-                    b.1.push(self.now, frame);
-                }
+            // any source can be delayed: it is drawn once more just for this
+            let (w, h) = self.out_size();
+            let key = (OffWhat::Input(src), w, h, false);
+            let slot = self.off_slot(key);
+            if self.delay_bufs.get(&id).is_some_and(|b| b.1 != key) {
+                self.delay_bufs.remove(&id);
             }
-            let shown = b.1.at(self.now - secs as f64);
-            let mut img = None;
-            if let Some((t, jpg)) = shown {
-                if t != b.3 {
-                    b.3 = t;
-                    img = media::decode_jpeg(&jpg);
-                }
+            let b = self.delay_bufs.entry(id).or_insert_with(|| (src, key, None, media::DelayLine::new(w, h)));
+            b.3.set_delay(secs);
+            let frame = slot.lock().unwrap().clone();
+            if let Some(f) = frame.filter(|f| b.2.as_ref().is_none_or(|l| !std::sync::Arc::ptr_eq(l, f))) {
+                b.2 = Some(f.clone());
+                b.3.push(f);
             }
+            let img = b.3.pic.lock().unwrap().take();
             if let Some(i) = self.inputs.iter_mut().find(|i| i.id == id) {
                 i.load_error = None;
                 if let Some(img) = img {
                     match &mut i.texture {
-                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                        None => i.texture = Some(ctx.load_texture(format!("delay{id}"), img, egui::TextureOptions::LINEAR)),
+                        Some(t) => media::show_on(t, img),
+                        None => i.texture = Some(ctx.load_texture(format!("delay{id}"), img, media::TEX)),
                     }
                 }
             }
@@ -1756,8 +1651,24 @@ impl MixerApp {
         if self.still() {
             return;
         }
-        let ff = self.ffmpeg();
         let now = self.now;
+        // other working size for all pictures: start the players again (never during a multi recording)
+        let lines = settings::FEED_SIZES.get(self.settings.feed_size).map_or(1080, |s| s.1);
+        if lines != media::feed_h() && self.mc_tracks.is_empty() {
+            media::set_feed_lines(lines);
+            let ids: Vec<u32> = self.feeds.keys().copied().collect();
+            for id in ids {
+                if let Some(i) = self.inputs.iter_mut().find(|i| i.id == id) {
+                    i.pos_start = i.position(now);
+                    i.pos_since = None;
+                }
+                self.stop_feed(id);
+            }
+            self.net_recvs.clear();
+            self.delay_bufs.clear();
+            self.stingers.iter_mut().for_each(|s| *s = None);
+        }
+        let ff = self.ffmpeg();
         // new colour / green-screen settings: restart the player once the mouse is released
         if !ctx.input(|i| i.pointer.any_down()) {
             let changed: Vec<u32> = self
@@ -1815,14 +1726,14 @@ impl MixerApp {
                 }
                 continue;
             }
-            if self.feeds.contains_key(&inp.id) || self.feed_failed.contains(&inp.id) || inp.paused {
+            if self.feeds.contains_key(&inp.id) || self.feed_failed.contains(&inp.id) || matches!(&inp.kind, SourceKind::Replay { .. }) {
                 continue;
             }
             let look = filters_for(inp, &self.settings);
             let res = match &inp.kind {
                 SourceKind::Video { path, looping } if sources::is_sound_file(path) => Feed::music(&ff, path, *looping, inp.pos_start),
                 SourceKind::Video { path, looping } => Feed::video(&ff, path, *looping, inp.pos_start, &look),
-                SourceKind::Device { name } => Feed::device(&ff, name, &look),
+                SourceKind::Device { name, mode, audio } => Feed::device(&ff, name, mode, audio, &look),
                 SourceKind::Screen { fps, window } => Feed::screen(&ff, *fps, window, &look),
                 SourceKind::Sequence { folder, fps, looping } => Feed::sequence(&ff, folder, *fps, *looping, &look),
                 SourceKind::Stream { url } => Feed::stream(&ff, url, &look),
@@ -1837,9 +1748,7 @@ impl MixerApp {
                 }
                 _ => continue,
             };
-            if res.is_ok() {
-                inp.pos_since = Some(now);
-            }
+            inp.pos_since = None;
             start.push((inp.id, res, look));
         }
         for (id, res, look) in start {
@@ -1856,32 +1765,43 @@ impl MixerApp {
                 }
             }
         }
-        let feeds = &self.feeds;
-        let seen = &mut self.feed_seen;
         let mut finished = Vec::new();
         let mut list_next = Vec::new();
+        let mut again = Vec::new();
         for inp in &mut self.inputs {
-            let Some(f) = feeds.get(&inp.id) else { continue };
-            let s = f.seq.load(std::sync::atomic::Ordering::Relaxed);
-            if seen.get(&inp.id) != Some(&s) && s > 0 && !inp.frozen {
-                seen.insert(inp.id, s);
-                let frame = f.slot.lock().unwrap().clone();
-                if let Some(buf) = frame {
-                    let img = egui::ColorImage::from_rgba_unmultiplied([media::FEED_W as usize, media::FEED_H as usize], &buf);
-                    match &mut inp.texture {
-                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                        None => inp.texture = Some(ctx.load_texture(format!("feed{}", inp.id), img, egui::TextureOptions::LINEAR)),
-                    }
+            let Some(f) = self.feeds.get_mut(&inp.id) else { continue };
+            if let Some(img) = f.pull(now, inp.paused).filter(|_| !inp.frozen) {
+                match &mut inp.texture {
+                    Some(t) => media::show_on(t, img),
+                    None => inp.texture = Some(ctx.load_texture(format!("feed{}", inp.id), img, media::TEX)),
                 }
+            }
+            if f.running() && !inp.paused && inp.pos_since.is_none() {
+                inp.pos_since = Some(now);
             }
             inp.load_error = f.error();
             // a video without repeat has reached its end: stop at the last picture
-            if f.ended() && inp.load_error.is_none() && matches!(inp.kind, SourceKind::Video { looping: false, .. } | SourceKind::Sequence { looping: false, .. }) {
+            if f.ended() && !inp.paused && inp.load_error.is_none() && matches!(inp.kind, SourceKind::Video { looping: false, .. } | SourceKind::Sequence { looping: false, .. }) {
                 finished.push(inp.id);
             }
-            if f.ended() && matches!(inp.kind, SourceKind::List { .. }) {
+            if f.ended() && !inp.paused && matches!(inp.kind, SourceKind::List { .. }) {
                 list_next.push(inp.id);
             }
+            // connection lost or device unplugged: try again by itself
+            if f.ended() && matches!(inp.kind, SourceKind::Device { .. } | SourceKind::Stream { .. } | SourceKind::Screen { .. }) {
+                let why = inp.load_error.take().unwrap_or_else(|| "Verbindung getrennt".into());
+                inp.load_error = Some(format!("{why} – neuer Versuch läuft …"));
+                let since = *self.feed_seen.entry(inp.id).or_insert(now);
+                if now - since > 3.0 {
+                    again.push(inp.id);
+                }
+            } else {
+                self.feed_seen.remove(&inp.id);
+            }
+        }
+        for id in again {
+            self.feeds.remove(&id);
+            self.feed_seen.remove(&id);
         }
         for id in list_next {
             // next file of the list (at the end: from the start or stop)
@@ -1897,7 +1817,6 @@ impl MixerApp {
                     i.paused = true;
                     i.pos_since = None;
                 }
-                self.stop_feed(id);
                 self.fire(5, id);
             } else {
                 self.step_list(id, 1);
@@ -1909,7 +1828,6 @@ impl MixerApp {
                 i.pos_since = None;
                 i.paused = true;
             }
-            self.stop_feed(id);
             self.fire(5, id);
         }
     }
@@ -1924,21 +1842,15 @@ impl MixerApp {
         settings::FRAME_RATES.get(self.settings.frame_rate).map_or(25.0, |f| f.1)
     }
 
-    /// Frames of the broadcast picture for recording and livestream.
-    fn ensure_capture(&mut self) -> (u32, u32, media::FrameSlot) {
-        if self.capture.is_none() {
-            let (cw, ch) = self.capture_size();
-            self.capture = Some(Capture::new(cw, ch));
-        }
-        let c = self.capture.as_ref().unwrap();
-        (c.w, c.h, c.slot.clone())
+    /// The broadcast picture as recordings, livestreams and guests get it.
+    fn pgm_key(&self) -> OffKey {
+        let (w, h) = self.out_size();
+        (OffWhat::Program(0xFFFF), w, h, false)
     }
 
-    fn needs_program_frames(&self) -> bool {
-        (self.rec_enc.is_some() && self.settings.recs[0].source == 0)
-            || (self.rec_enc2.is_some() && self.settings.recs[1].source == 0)
-            || !self.stream_encs.is_empty()
-            || (self.guest_server.is_some() && self.guest_shared.any_connected())
+    /// Picture slot of an output picture (it is rendered as long as something needs it).
+    fn off_slot(&mut self, key: OffKey) -> media::FrameSlot {
+        self.off_jobs.entry(key).or_default().clone()
     }
 
     /// Is NDI switched on anywhere (outputs, single sources, sound outputs, sources, search)?
@@ -1984,6 +1896,8 @@ impl MixerApp {
         match o.source {
             1 => OffWhat::Preview,
             2 => OffWhat::Input(o.input),
+            3 => OffWhat::Multi(0),
+            4 => OffWhat::Multi(1),
             _ => OffWhat::Program(o.overlays),
         }
     }
@@ -2006,7 +1920,17 @@ impl MixerApp {
         let mut wanted: Vec<OffKey> = self.settings.outputs.iter().filter(|o| o.ndi || o.omt || o.srt).map(|o| self.out_key(o)).collect();
         wanted.extend(self.stream_off.iter().copied());
         wanted.extend(self.mc_off.iter().copied());
+        let recs = [self.rec_enc.is_some(), self.rec_enc2.is_some()];
+        wanted.extend((0..2).filter(|k| recs[*k]).filter_map(|k| self.rec_keys[k]));
+        wanted.extend(self.snap_key);
+        if self.guest_server.is_some() && self.guest_shared.any_connected() {
+            wanted.push(self.pgm_key());
+        }
+        wanted.extend(self.replays.keys());
+        wanted.extend(self.delay_bufs.values().map(|b| b.1));
+        wanted.extend(self.net_off.iter().copied());
         self.off_jobs.retain(|k, _| wanted.contains(k));
+        self.off_targets.retain(|k, _| wanted.contains(k));
         for k in wanted {
             self.off_jobs.entry(k).or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(None)));
         }
@@ -2113,14 +2037,6 @@ impl MixerApp {
             }
         }
         self.sync_net_sends();
-        let want_pv = (self.rec_enc.is_some() && self.settings.recs[0].source == 1) || (self.rec_enc2.is_some() && self.settings.recs[1].source == 1);
-        if want_pv && self.capture_pv.is_none() {
-            let (w, h) = self.capture_size();
-            self.capture_pv = Some(Capture::new(w, h));
-        } else if !want_pv {
-            self.capture_pv = None;
-        }
-        self.release_capture_if_idle();
     }
 
     fn start_net_out(&mut self, o: &settings::OutputCfg, target: &str) -> Result<Encoder, String> {
@@ -2161,40 +2077,85 @@ impl MixerApp {
         if self.off_jobs.is_empty() || self.still() {
             return;
         }
-        let step = 1.0 / self.fps().clamp(10.0, 60.0) as f64;
-        if self.now - self.last_off < step * 0.9 {
-            return;
+        let step = 1.0 / self.fps().clamp(5.0, 60.0) as f64;
+        let due = self.now >= self.next_off - 0.003;
+        if due {
+            // steady steps; after a hold-up start counting anew
+            self.next_off = if self.now - self.next_off > step { self.now + step } else { self.next_off + step };
         }
-        self.last_off = self.now;
         let ppp = ctx.pixels_per_point();
         let jobs: Vec<(OffKey, media::FrameSlot)> = self.off_jobs.iter().map(|(k, v)| (*k, v.clone())).collect();
         for (key, slot) in jobs {
             let (what, w, h, alpha) = key;
-            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(w as f32 / ppp, h as f32 / ppp));
-            let layer = egui::LayerId::new(egui::Order::Background, egui::Id::new(("lm_off", format!("{key:?}"))));
-            let p = Painter::new(ctx.clone(), layer, rect);
-            match what {
-                OffWhat::Program(mask) => self.draw_program_ex(&p, rect, mask, alpha),
-                OffWhat::Preview => self.draw_preview_pic(&p, rect),
-                OffWhat::Input(id) => {
-                    if !alpha {
-                        p.rect_filled(rect, 0.0, Color32::BLACK);
-                    }
-                    if let Some(i) = self.get(Some(id)) {
-                        draw_input(&p, rect, i, 1.0, self.now, &self.inputs);
+            let (target, copier) = self
+                .off_targets
+                .entry(key)
+                .or_insert_with(|| {
+                    // copying the pictures out of the graphics card's buffers is a job of its own
+                    let (tx, rx) = channel::<eframe::egui_glow::takedeck::Shot>();
+                    std::thread::spawn(move || {
+                        while let Ok(shot) = rx.recv() {
+                            let mut px = shot.into_vec();
+                            if alpha {
+                                finish_pixels(&mut px);
+                            }
+                            *slot.lock().unwrap() = Some(std::sync::Arc::new(px));
+                        }
+                    });
+                    (std::sync::Arc::new(std::sync::Mutex::new(eframe::egui_glow::takedeck::OffTarget::new(w, h))), tx)
+                })
+                .clone();
+            let prims = due.then(|| {
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(w as f32 / ppp, h as f32 / ppp));
+                let layer = egui::LayerId::new(egui::Order::Background, egui::Id::new(("lm_off", format!("{key:?}"))));
+                let p = Painter::new(ctx.clone(), layer, rect);
+                match what {
+                    OffWhat::Program(mask) => self.draw_program_ex(&p, rect, mask, alpha),
+                    OffWhat::Preview => self.draw_preview_pic(&p, rect),
+                    OffWhat::Multi(k) => self.draw_multiview_n(&p, rect, k as usize),
+                    OffWhat::Input(id) => {
+                        if !alpha {
+                            p.rect_filled(rect, 0.0, Color32::BLACK);
+                        }
+                        if let Some(i) = self.get(Some(id)) {
+                            draw_input(&p, rect, i, 1.0, self.now, &self.inputs);
+                        }
                     }
                 }
-            }
-            let shapes: Vec<egui::epaint::ClippedShape> = ctx.graphics_mut(|g| std::mem::take(g.entry(layer))).all_entries().cloned().collect();
-            let prims = ctx.tessellate(shapes, ppp);
+                let shapes: Vec<egui::epaint::ClippedShape> = ctx.graphics_mut(|g| std::mem::take(g.entry(layer))).all_entries().cloned().collect();
+                ctx.tessellate(shapes, ppp)
+            });
+            // finished pictures are fetched on every drawing, new ones started when due
             let cb = eframe::egui_glow::CallbackFn::new(move |_info, painter| {
-                let mut px = painter.render_offscreen([w, h], ppp, &prims, [0.0; 4]);
-                finish_pixels(&mut px, alpha);
-                *slot.lock().unwrap() = Some(std::sync::Arc::new(px));
+                let clear = [0.0, 0.0, 0.0, if alpha { 0.0 } else { 1.0 }];
+                painter.render_target(&mut target.lock().unwrap(), ppp, prims.as_deref(), clear, &mut |shot| {
+                    let _ = copier.send(shot);
+                });
             });
             ctx.layer_painter(egui::LayerId::background())
                 .add(egui::PaintCallback { rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(1.0, 1.0)), callback: std::sync::Arc::new(cb) });
         }
+    }
+
+    /// Colour correction, key and LUT of every source, for the graphics card.
+    fn sync_looks(&mut self) {
+        let all = self.inputs.iter().filter_map(|i| Some((i.texture.as_ref()?.id(), i.look.gpu()?))).collect();
+        eframe::egui_glow::takedeck::set_looks(all);
+    }
+
+    /// Drawing runs at a multiple of the broadcast's frame rate, so every output picture is new
+    /// and none is shown twice.
+    fn keep_pace(&mut self) {
+        let fps = self.fps().clamp(5.0, 60.0) as f64;
+        let ui = settings::UI_RATES.get(self.settings.ui_rate).map_or(0.0, |r| r.1) as f64;
+        let rate = if ui > 0.0 && self.off_jobs.is_empty() { ui } else { fps * (50.0 / fps).ceil().max(1.0) };
+        let step = std::time::Duration::from_secs_f64(1.0 / rate);
+        let now = std::time::Instant::now();
+        let due = self.next_tick.unwrap_or(now);
+        if due > now {
+            std::thread::sleep((due - now).min(step));
+        }
+        self.next_tick = Some(if now > due + step { now + step } else { due + step });
     }
 
     fn out_states(&self) -> Vec<String> {
@@ -2218,16 +2179,6 @@ impl MixerApp {
             .collect()
     }
 
-    /// Picture slot of a source that delivers real pictures (players, cameras, NDI/OMT).
-    fn source_slot(&self, id: u32) -> Option<media::FrameSlot> {
-        self.feeds
-            .get(&id)
-            .map(|f| f.slot.clone())
-            .or_else(|| self.net_recvs.get(&id).map(|r| r.1.slot.clone()))
-            .or_else(|| self.guest_frames.get(&id).cloned())
-            .or_else(|| self.clock_feeds.get(&id).map(|c| c.slot.clone()))
-    }
-
     /// State lines of the single-source and sound-only senders.
     pub(crate) fn net_extra_states(&self) -> Vec<String> {
         let mut v: Vec<String> = self.net_extra.values().map(|(_, s)| s.state.lock().unwrap().clone()).collect();
@@ -2249,7 +2200,7 @@ impl MixerApp {
                         SourceKind::Clock { .. } => 2,
                         _ => continue,
                     };
-                    wanted.push((format!("{p}|q{}", i.id), format!("{prefix} {}", i.name.trim()), p, Some(i.id), None, kind));
+                    wanted.push((format!("{p}|q{}|{:?}|{}", i.id, self.out_size(), self.fps()), format!("{prefix} {}", i.name.trim()), p, Some(i.id), None, kind));
                 }
             }
             if self.settings.net_audio_outs[p as usize] {
@@ -2263,6 +2214,8 @@ impl MixerApp {
         self.net_extra.retain(|k, v| wanted.iter().any(|w| w.0 == *k && w.1 == v.0));
         let clocks: Vec<u32> = wanted.iter().filter(|w| w.5 == 2).filter_map(|w| w.3).collect();
         self.clock_feeds.retain(|id, _| clocks.contains(id));
+        let (ow, oh) = self.out_size();
+        self.net_off = wanted.iter().filter(|w| w.5 == 0).filter_map(|w| Some((OffWhat::Input(w.3?), ow, oh, false))).collect();
         for (key, name, p, input, out, kind) in wanted {
             if self.net_extra.contains_key(&key) {
                 continue;
@@ -2272,12 +2225,9 @@ impl MixerApp {
                 (1, _) => (0, 0, std::sync::Arc::new(std::sync::Mutex::new(None))),
                 (2, Some(id)) => {
                     let c = self.clock_feeds.entry(id).or_insert_with(crate::netvideo::ClockFeed::start);
-                    (media::FEED_W, media::FEED_H, c.slot.clone())
+                    (crate::netvideo::CLOCK_W, crate::netvideo::CLOCK_H, c.slot.clone())
                 }
-                (_, Some(id)) => match self.source_slot(id) {
-                    Some(s) => (media::FEED_W, media::FEED_H, s),
-                    None => continue, // camera not running yet: try again next time
-                },
+                (_, Some(id)) => (ow, oh, self.off_slot((OffWhat::Input(id), ow, oh, false))),
                 _ => continue,
             };
             let sound = match (out, input) {
@@ -2350,17 +2300,15 @@ impl MixerApp {
             let mut img = None;
             if seq != r.2 {
                 r.2 = seq;
-                if let Some(buf) = r.1.slot.lock().unwrap().clone() {
-                    img = Some(egui::ColorImage::from_rgba_unmultiplied([media::FEED_W as usize, media::FEED_H as usize], &buf));
-                }
+                img = r.1.pic.lock().unwrap().clone();
             }
             if let Some(i) = self.inputs.iter_mut().find(|i| i.id == id) {
                 i.load_error = if i.texture.is_some() && err.as_deref().is_some_and(|e| e.ends_with("…")) { None } else { err };
                 if let Some(img) = img {
                     if !i.frozen {
                         match &mut i.texture {
-                            Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                            None => i.texture = Some(ctx.load_texture(format!("net{id}"), img, egui::TextureOptions::LINEAR)),
+                            Some(t) => media::show_on(t, img),
+                            None => i.texture = Some(ctx.load_texture(format!("net{id}"), img, media::TEX)),
                         }
                     }
                 }
@@ -2477,7 +2425,8 @@ impl MixerApp {
         // the broadcast for the guests, five pictures a second
         if server_on && self.guest_shared.any_connected() && self.now - self.last_guest_pgm > 0.2 && !self.guest_pgm_busy.load(Ordering::Relaxed) {
             self.last_guest_pgm = self.now;
-            let (w, h, slot) = self.ensure_capture();
+            let key = self.pgm_key();
+            let (w, h, slot) = (key.1, key.2, self.off_slot(key));
             let frame = slot.lock().unwrap().clone();
             if let Some(frame) = frame {
                 self.guest_pgm_busy.store(true, Ordering::Relaxed);
@@ -2539,19 +2488,6 @@ impl MixerApp {
         let i = self.new_input(&label, SourceKind::Net { proto: (proto == crate::netvideo::Proto::Omt) as u8, name: name.to_string() });
         let id = self.add(i);
         self.preview = Some(id);
-    }
-
-    fn capture_size(&self) -> (u32, u32) {
-        let (ow, _) = self.out_size();
-        let cw = (ow.min(1280) / 2) * 2;
-        let ch = ((cw as f32 / self.settings.aspect()) / 2.0).round() as u32 * 2;
-        (cw, ch)
-    }
-
-    fn release_capture_if_idle(&mut self) {
-        if !self.needs_program_frames() {
-            self.capture = None;
-        }
     }
 
     fn target_dir(&self) -> PathBuf {
@@ -2668,16 +2604,10 @@ impl MixerApp {
     /// Starts recording `k` (0 or 1) with its own settings.
     fn start_one_record(&mut self, k: usize) -> Result<Encoder, String> {
         let r = self.settings.recs[k].clone();
-        let (cw, ch, slot) = if r.source == 1 {
-            if self.capture_pv.is_none() {
-                let (w, h) = self.capture_size();
-                self.capture_pv = Some(Capture::new(w, h));
-            }
-            let c = self.capture_pv.as_ref().unwrap();
-            (c.w, c.h, c.slot.clone())
-        } else {
-            self.ensure_capture()
-        };
+        let (w, h) = self.out_size();
+        let key = if r.source == 1 { (OffWhat::Preview, w, h, false) } else { self.pgm_key() };
+        self.rec_keys[k] = Some(key);
+        let (cw, ch, slot) = (key.1, key.2, self.off_slot(key));
         let dir = self.target_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("Ordner nicht anlegbar: {e}"))?;
         let (mut args, ext) = self.rec_cfg_args(k, cw, ch);
@@ -2759,8 +2689,7 @@ impl MixerApp {
         if self.rec_enc.is_some() || self.rec_enc2.is_some() {
             self.recording = Some(self.now);
         } else {
-            self.release_capture_if_idle();
-        }
+            }
         self.say(msgs.join(" · "));
     }
 
@@ -2780,7 +2709,6 @@ impl MixerApp {
                 self.relays_closing.push((self.now, r));
             }
         }
-        self.release_capture_if_idle();
     }
 
     /// Sound only (WAV, 48 kHz, 32 bit): the sum, as heard on air.
@@ -2838,7 +2766,9 @@ impl MixerApp {
                 let slot = self.off_jobs.entry(key).or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(None))).clone();
                 (key.1, key.2, slot)
             } else {
-                self.ensure_capture()
+                let key = self.pgm_key();
+                self.stream_off.push(key);
+                (key.1, key.2, self.off_slot(key))
             };
             let rx = match sound {
                 0 => self.audio.add_sink(None),
@@ -2883,8 +2813,7 @@ impl MixerApp {
         if self.stream_encs.is_empty() {
             self.say(errors.join(" · "));
             self.stream_off.clear();
-            self.release_capture_if_idle();
-            return;
+                return;
         }
         self.stream = StreamState::Connecting(self.now);
     }
@@ -2945,7 +2874,6 @@ impl MixerApp {
         }
         self.stream_off.clear();
         self.stream = StreamState::Off;
-        self.release_capture_if_idle();
     }
 
     /// Every 10 s while recording: free space and skipped pictures.
@@ -3040,7 +2968,6 @@ impl MixerApp {
         if let Some(m) = msgs.pop() {
             self.say(m);
         }
-        self.release_capture_if_idle();
         // camera list arrived?
         if let Some(rx) = &self.cam_rx {
             if let Ok(r) = rx.try_recv() {
@@ -3066,8 +2993,8 @@ impl MixerApp {
         }
         if s.kind == TransKind::Stinger {
             // the video decides the length
-            match self.stingers.get(s.stinger.min(7) as usize).and_then(|x| x.as_ref()).filter(|st| !st.frames.is_empty()) {
-                Some(st) => dur = st.frames.len() as f64 / st.fps,
+            match self.stingers.get(s.stinger.min(7) as usize).and_then(|x| x.as_ref()).filter(|st| st.dur > 0.0) {
+                Some(st) => dur = st.dur,
                 None => {
                     self.say(format!("Stinger-Übergang: Stinger {} hat kein Video (Einstellungen → Bedienung) – es wird geschnitten.", s.stinger.min(7) + 1));
                     dur = 0.05;
@@ -3401,7 +3328,9 @@ impl MixerApp {
                 _ => self.toggle_playlist(),
             },
             "momentaufnahme" => self.want_snapshot = true,
-            "wiederholung" => self.start_replay(None),
+            // only when trying things out: picture of the program window
+            "_foto" if std::env::var("TAKEDECK_CONFIG_DIR").is_ok() => self.test_photo = true,
+            "wiederholung" => self.replay_cmd(&w[1..])?,
             "mischung" => {
                 // mischung N schnitt | blende [ms] | vorschau Q | sendung Q
                 let id = input_at(self, num(1)?)?;
@@ -3983,6 +3912,7 @@ impl MixerApp {
             playlists: self.all_playlists(),
             playlist_sel: self.playlist_sel,
             data_sources: self.data_sources.clone(),
+            replay_cams: self.replay_cams.clone(),
         }
     }
 
@@ -4015,6 +3945,8 @@ impl MixerApp {
                 self.feed_seen.clear();
                 self.feed_failed.clear();
                 self.inputs = p.inputs;
+                self.replay_cams = p.replay_cams;
+                self.replay_cam = 0;
                 self.program = p.program;
                 self.preview = p.preview;
                 self.slots = p.slots;
@@ -4081,7 +4013,7 @@ impl MixerApp {
     // ---------------------------------------------------------------- per frame
 
     fn tick(&mut self, ctx: &egui::Context) {
-        self.now = ctx.input(|i| i.time);
+        self.now = self.clock.elapsed().as_secs_f64();
         let dt = ctx.input(|i| i.unstable_dt).clamp(0.0005, 0.25);
         self.dt = self.dt * 0.95 + dt * 0.05;
 
@@ -4144,9 +4076,7 @@ impl MixerApp {
             }
             let src = match &inp.kind {
                 SourceKind::Bars => Some(audio::StripSrc::Tone),
-                SourceKind::Video { .. } | SourceKind::Stream { .. } | SourceKind::List { .. } => {
-                    self.feeds.get(&inp.id).and_then(|f| f.audio.as_ref()).map(|a| audio::StripSrc::Buf(a.buf.clone()))
-                }
+                k if k.is_feed() || matches!(k, SourceKind::Replay { .. }) => self.feeds.get(&inp.id).and_then(|f| f.sound()),
                 SourceKind::Net { .. } => self.net_recvs.get(&inp.id).map(|r| audio::StripSrc::Buf(r.1.audio.clone())),
                 SourceKind::AudioIn { .. } => self
                     .afeeds
@@ -4219,7 +4149,8 @@ impl MixerApp {
         if let Some(at) = self.snapshot_wait {
             if self.now - at > 3.0 {
                 self.snapshot_wait = None;
-                self.say("Momentaufnahme fehlgeschlagen");
+                self.snap_key = None;
+                self.say("Momentaufnahme fehlgeschlagen: Es kam kein Bild von der Grafikkarte. Bitte noch einmal versuchen.");
             }
         }
 
@@ -4260,53 +4191,50 @@ impl MixerApp {
         let events = ctx.input(|i| i.raw.events.clone());
         for ev in events {
             if let egui::Event::Screenshot { image, .. } = ev {
-                if self.capture_main {
-                    self.capture_main = false;
-                    let ppp = ctx.pixels_per_point();
-                    for c in self.capture.iter().chain(self.replay_cap.iter()) {
-                        c.submit(image.clone(), crop_px(self.program_rect, ppp, image.size));
-                    }
-                    if let Some(c) = &self.capture_pv {
-                        c.submit(image.clone(), crop_px(self.preview_rect, ppp, image.size));
-                    }
+                if self.screenshot.is_none() {
+                    let _ = save_color_image(&image, None, None, &settings::config_dir().join("_foto.png"));
+                    continue;
                 }
                 let empty = image.size[0] == 0 || image.size[1] == 0;
                 if empty && self.screenshot.is_some() && self.shot_requested {
                     self.shot_requested = false; // window was hidden: try again
-                } else if empty && self.snapshot_rect.take().is_some() {
-                    self.snapshot_wait = None;
-                    self.say("Momentaufnahme nicht möglich: Fenster ist minimiert".to_string());
                 } else if empty {
                 } else if let Some(path) = self.screenshot.clone().filter(|_| self.shot_requested) {
                     let _ = save_color_image(&image, None, None, &path);
                     self.allow_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                } else if let Some(r) = self.snapshot_rect.take() {
-                    self.snapshot_wait = None;
-                    let ppp = ctx.pixels_per_point();
-                    let (tx, rx) = channel();
-                    self.saving = Some(rx);
-                    let dir = if self.settings.rec_folder.is_empty() {
-                        pictures_dir().join("TakeDeck")
-                    } else {
-                        PathBuf::from(&self.settings.rec_folder)
-                    };
-                    let size = if self.settings.snapshot_full_size {
-                        let w = settings::OUTPUT_SIZES.get(self.settings.output_size).map_or(1920, |s| s.1);
-                        Some((w, (w as f32 / self.settings.aspect()).round() as u32))
-                    } else {
-                        None
-                    };
-                    std::thread::spawn(move || {
-                        let res = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| {
-                            let file = dir.join(format!("Momentaufnahme_{}.png", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")));
-                            save_color_image(&image, Some((r, ppp)), size, &file).map(|_| file)
-                        });
-                        let _ = tx.send(res);
-                    });
                 }
             }
         }
+    }
+
+    /// Momentaufnahme: the broadcast picture in full output size as a PNG.
+    fn sync_snapshot(&mut self) {
+        if std::mem::take(&mut self.want_snapshot) && self.snap_key.is_none() && self.saving.is_none() {
+            let mut key = self.pgm_key();
+            if !self.settings.snapshot_full_size && key.1 > 1280 {
+                key.2 = (key.2 * 1280 / key.1) / 2 * 2;
+                key.1 = 1280;
+            }
+            self.snap_key = Some(key);
+            self.snapshot_wait = Some(self.now);
+        }
+        let Some(key) = self.snap_key else { return };
+        // a recording may use the same picture: take the first one that is there
+        let Some(px) = self.off_jobs.get(&key).and_then(|s| s.lock().unwrap().clone()) else { return };
+        self.snap_key = None;
+        self.snapshot_wait = None;
+        let (tx, rx) = channel();
+        self.saving = Some(rx);
+        let dir = if self.settings.rec_folder.is_empty() { pictures_dir().join("TakeDeck") } else { PathBuf::from(&self.settings.rec_folder) };
+        std::thread::spawn(move || {
+            let file = dir.join(format!("Momentaufnahme_{}.png", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S-%3f")));
+            let res = std::fs::create_dir_all(&dir)
+                .map_err(|e| e.to_string())
+                .and_then(|_| image::save_buffer(&file, &px, key.1, key.2, image::ExtendedColorType::Rgba8).map_err(|e| e.to_string()))
+                .map(|_| file);
+            let _ = tx.send(res);
+        });
     }
 }
 
@@ -4317,6 +4245,7 @@ impl Drop for MixerApp {
         all.extend(self.rec_enc.iter());
         all.extend(self.rec_enc2.iter());
         all.extend(self.stream_encs.iter());
+        all.extend(self.replays.encoders());
         all.extend(self.mc_tracks.iter().filter_map(|t| t.enc.as_ref()));
         all.extend(self.finishing.iter().map(|(_, e)| e));
         all.extend(self.net_outs.iter().flatten().filter_map(|o| o.enc.as_ref()));
@@ -4333,6 +4262,7 @@ impl Drop for MixerApp {
 
 impl eframe::App for MixerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.keep_pace();
         self.tick(ctx);
         self.handle_screenshots(ctx);
 
@@ -4422,6 +4352,7 @@ impl eframe::App for MixerApp {
         self.ui_convert(ctx);
         self.ui_data_window(ctx);
         self.ui_social(ctx);
+        self.ui_replays(ctx);
         self.ui_overlay_cfg(ctx);
         self.ui_settings(ctx);
         self.ui_confirm(ctx);
@@ -4432,32 +4363,13 @@ impl eframe::App for MixerApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
 
+        self.sync_snapshot();
+        self.sync_replay();
+        self.sync_looks();
         self.render_offscreen(ctx);
 
-        // frames for recording / livestream: from Ausgabe-Fenster A if it shows the
-        // broadcast (sharper), otherwise from the broadcast picture in the main window
-        self.sync_replay(ctx);
-        if (self.needs_program_frames() && self.capture.is_some()) || self.replay_cap.is_some() || self.capture_pv.is_some() {
-            let step = 1.0 / self.fps().min(30.0) as f64;
-            if self.now - self.last_capture >= step {
-                self.last_capture = self.now;
-                if self.fullscreen_on[0] && self.settings.fullscreen[0].source == 0 && self.settings.fullscreen[0].overlays == 0xFFFF && self.capture_pv.is_none() {
-                    self.capture_out = true;
-                } else if can_grab(ctx) {
-                    self.capture_main = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-                }
-            }
-        }
-
-        // Momentaufnahme: grab the window, cut out the broadcast picture
-        if self.want_snapshot {
-            self.want_snapshot = false;
-            if self.saving.is_none() && self.snapshot_wait.is_none() && self.program_rect.is_positive() && can_grab(ctx) {
-                self.snapshot_rect = Some(self.program_rect);
-                self.snapshot_wait = Some(self.now);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-            }
+        if std::mem::take(&mut self.test_photo) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
 
         // --screenshot: draw ~120 frames, then grab the window and quit
@@ -4505,12 +4417,8 @@ impl eframe::App for MixerApp {
             }
             ctx.request_repaint();
         } else {
-            let rate = settings::UI_RATES.get(self.settings.ui_rate).map_or(0.0, |r| r.1);
-            if rate > 0.0 {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f32(1.0 / rate));
-            } else {
-                ctx.request_repaint();
-            }
+            // the pace is kept at the start of the next drawing
+            ctx.request_repaint();
         }
     }
 }
@@ -4737,16 +4645,12 @@ fn filters_for(i: &Input, s: &Settings) -> String {
         _ => {}
     }
     // picture shape (the player first fits the picture into the frame)
-    let (w, h) = (media::FEED_W, media::FEED_H);
+    let (w, h) = (media::feed_w(), media::feed_h());
     match i.aspect {
         1 | 4 => f.push(format!("scale={w}:{h}")),
         2 => f.push(format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")),
         3 => f.push(format!("scale={}:{h}", h * 4 / 3)),
         _ => {}
-    }
-    let look = i.look.filters();
-    if !look.is_empty() {
-        f.push(look);
     }
     // the graphics-card setting is part of the key so a change restarts the players
     if s.hw_decoder && matches!(i.kind, SourceKind::Video { .. } | SourceKind::Stream { .. }) {
@@ -4798,16 +4702,6 @@ pub(crate) fn can_grab(ctx: &egui::Context) -> bool {
         let size_ok = v.inner_rect.map_or(true, |r| r.width() >= 2.0 && r.height() >= 2.0);
         min_ok && size_ok && i.screen_rect().width() >= 2.0 && i.screen_rect().height() >= 2.0
     })
-}
-
-fn crop_px(r: Rect, ppp: f32, size: [usize; 2]) -> [usize; 4] {
-    let [w, h] = size;
-    [
-        ((r.left() * ppp).round().max(0.0) as usize).min(w),
-        ((r.top() * ppp).round().max(0.0) as usize).min(h),
-        ((r.right() * ppp).round().max(0.0) as usize).min(w),
-        ((r.bottom() * ppp).round().max(0.0) as usize).min(h),
-    ]
 }
 
 fn videos_dir() -> PathBuf {

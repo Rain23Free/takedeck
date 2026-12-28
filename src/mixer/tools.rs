@@ -285,15 +285,15 @@ impl MixerApp {
             for inp in &self.inputs {
                 let st = self.tools.inputs.get(&inp.id);
                 let video = if self.feeds.contains_key(&inp.id) || self.net_recvs.contains_key(&inp.id) {
-                    format!("{}×{} · {:.1} B/s", media::FEED_W, media::FEED_H, st.map_or(0.0, |s| s.fps))
+                    format!("{}×{} · {:.1} B/s", media::feed_w(), media::feed_h(), st.map_or(0.0, |s| s.fps))
                 } else {
                     "gezeichnet".into()
                 };
                 let audio_buf = self
                     .feeds
                     .get(&inp.id)
-                    .and_then(|f| f.audio.as_ref())
-                    .map(|a| a.buf.lock().unwrap().len())
+                    .and_then(|f| f.sound())
+                    .and_then(|a| if let audio::StripSrc::Buf(b) | audio::StripSrc::File(b) = a { Some(b.lock().unwrap().len()) } else { None })
                     .or_else(|| self.afeeds.get(&inp.id).map(|a| a.buf.lock().unwrap().len()));
                 let audio = match audio_buf {
                     Some(n) => format!("Puffer {} ms", n * 1000 / (audio::RATE as usize * 2)),

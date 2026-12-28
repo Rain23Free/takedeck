@@ -87,6 +87,7 @@ pub struct Painter {
     program: glow::Program,
     u_screen_size: glow::UniformLocation,
     u_sampler: glow::UniformLocation,
+    look: crate::takedeck::LookUniforms,
     is_webgl_1: bool,
     vao: crate::vao::VertexArrayObject,
     srgb_textures: bool,
@@ -213,6 +214,8 @@ impl Painter {
             let u_screen_size = gl.get_uniform_location(program, "u_screen_size").unwrap();
             let u_sampler = gl.get_uniform_location(program, "u_sampler").unwrap();
 
+            let look = crate::takedeck::LookUniforms::new(&gl, program);
+
             let vbo = gl.create_buffer()?;
 
             let a_pos_loc = gl.get_attrib_location(program, "a_pos").unwrap();
@@ -258,6 +261,7 @@ impl Painter {
                 program,
                 u_screen_size,
                 u_sampler,
+                look,
                 is_webgl_1,
                 vao,
                 srgb_textures,
@@ -338,6 +342,7 @@ impl Painter {
             self.gl
                 .uniform_2_f32(Some(&self.u_screen_size), width_in_points, height_in_points);
             self.gl.uniform_1_i32(Some(&self.u_sampler), 0);
+            self.look.reset(&self.gl);
             self.gl.active_texture(glow::TEXTURE0);
 
             self.vao.bind(&self.gl);
@@ -487,12 +492,16 @@ impl Painter {
             }
 
             unsafe {
+                let look = self.look.apply(&self.gl, mesh.texture_id);
                 self.gl.draw_elements(
                     glow::TRIANGLES,
                     mesh.indices.len() as i32,
                     glow::UNSIGNED_INT,
                     0,
                 );
+                if look {
+                    self.look.off(&self.gl);
+                }
             }
 
             check_for_gl_error!(&self.gl, "paint_mesh");
@@ -656,43 +665,11 @@ impl Painter {
         }
     }
 
-    /// TakeDeck: paints `prims` into an own picture of `w`×`h` pixels (not on the screen) and
-    /// reads it back as RGBA, top row first. Colours come out premultiplied by alpha.
-    /// Meant to be called from inside a paint callback; the screen framebuffer is bound again afterwards.
-    pub fn render_offscreen(
-        &self,
-        [w, h]: [u32; 2],
-        pixels_per_point: f32,
-        prims: &[egui::ClippedPrimitive],
-        clear_color: [f32; 4],
-    ) -> Vec<u8> {
+    /// TakeDeck: paints `prims` into the framebuffer that is bound (`w`×`h` pixels).
+    pub(crate) unsafe fn paint_into(&self, [w, h]: [u32; 2], pixels_per_point: f32, prims: &[egui::ClippedPrimitive], clear_color: [f32; 4]) {
         let gl = &self.gl;
-        let mut pixels = vec![0_u8; (w * h * 4) as usize];
-        if w == 0 || h == 0 {
-            return pixels;
-        }
         unsafe {
-            let Ok(tex) = gl.create_texture() else { return pixels };
-            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA8 as _,
-                w as _,
-                h as _,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(None),
-            );
-            let Ok(fbo) = gl.create_framebuffer() else {
-                gl.delete_texture(tex);
-                return pixels;
-            };
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
             clear(gl, [w, h], clear_color);
-
             // same state as for the screen
             gl.enable(glow::SCISSOR_TEST);
             gl.disable(glow::CULL_FACE);
@@ -708,36 +685,27 @@ impl Painter {
             gl.use_program(Some(self.program));
             gl.uniform_2_f32(Some(&self.u_screen_size), w as f32 / pixels_per_point, h as f32 / pixels_per_point);
             gl.uniform_1_i32(Some(&self.u_sampler), 0);
+            self.look.reset(gl);
             gl.active_texture(glow::TEXTURE0);
             self.vao.bind(gl);
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.element_array_buffer));
-
             for egui::ClippedPrimitive { clip_rect, primitive } in prims {
                 set_clip_rect(gl, [w, h], pixels_per_point, *clip_rect);
-                if let Primitive::Mesh(mesh) = primitive {
-                    if let Some(texture) = self.texture(mesh.texture_id) {
-                        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-                        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&mesh.vertices), glow::STREAM_DRAW);
-                        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.element_array_buffer));
-                        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytemuck::cast_slice(&mesh.indices), glow::STREAM_DRAW);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                        gl.draw_elements(glow::TRIANGLES, mesh.indices.len() as i32, glow::UNSIGNED_INT, 0);
-                    }
+                let Primitive::Mesh(mesh) = primitive else { continue };
+                let Some(texture) = self.texture(mesh.texture_id) else { continue };
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&mesh.vertices), glow::STREAM_DRAW);
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.element_array_buffer));
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytemuck::cast_slice(&mesh.indices), glow::STREAM_DRAW);
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                let look = self.look.apply(gl, mesh.texture_id);
+                gl.draw_elements(glow::TRIANGLES, mesh.indices.len() as i32, glow::UNSIGNED_INT, 0);
+                if look {
+                    self.look.off(gl);
                 }
             }
             gl.disable(glow::SCISSOR_TEST);
-            gl.read_pixels(0, 0, w as _, h as _, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
-            gl.bind_framebuffer(glow::FRAMEBUFFER, self.intermediate_fbo());
-            gl.delete_framebuffer(fbo);
-            gl.delete_texture(tex);
         }
-        // OpenGL starts at the bottom row
-        let row = (w * 4) as usize;
-        let mut flipped = Vec::with_capacity(pixels.len());
-        for r in pixels.chunks_exact(row).rev() {
-            flipped.extend_from_slice(r);
-        }
-        flipped
     }
 
     pub fn read_screen_rgba(&self, [w, h]: [u32; 2]) -> egui::ColorImage {

@@ -7,6 +7,7 @@ mod delay;
 mod designer;
 mod extras;
 mod guests;
+mod lut;
 mod media;
 mod midi;
 mod mixer;
@@ -47,6 +48,8 @@ fn main() -> eframe::Result<()> {
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport,
+        // the mixer keeps its own steady pace (a multiple of the broadcast's frame rate)
+        vsync: false,
         ..Default::default()
     };
     #[cfg(target_os = "macos")]

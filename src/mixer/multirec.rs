@@ -41,6 +41,7 @@ impl MixerApp {
         match o.source {
             1 => "Vorschau".into(),
             2 => self.get(Some(o.input)).map_or("(Quelle fehlt)".into(), |i| i.name.clone()),
+            n @ (3 | 4) => format!("Multiansicht {}", n - 2),
             _ => "Sendung".into(),
         }
     }
@@ -77,11 +78,8 @@ impl MixerApp {
                     let snd = (cfg.sound == 0 && has_sound).then(|| self.audio.add_sink(Some(id)));
                     if sound_only {
                         (name, None, snd)
-                    } else if let Some(feed) = self.feeds.get(&id) {
-                        // cameras and videos: their own full pictures
-                        (name, Some((media::FEED_W, media::FEED_H, feed.slot.clone())), snd)
                     } else {
-                        // titles, pictures, colours …: drawn for the recording
+                        // drawn for the recording in the output size: steady even if the source restarts
                         let (w, h) = self.out_size();
                         let key = (OffWhat::Input(id), w, h, false);
                         self.mc_off.push(key);

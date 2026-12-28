@@ -404,6 +404,7 @@ impl MixerApp {
         let mut toggle_play = false;
         let mut timer: Option<u8> = None;
         let mut replay = false;
+        let ffmpeg = self.ffmpeg();
         let mut ptz_msg: Option<String> = None;
         let mut list_step: Option<i64> = None;
         let mut open_designer = false;
@@ -694,7 +695,63 @@ impl MixerApp {
                             });
                             ui.end_row();
                         }
-                        SourceKind::Device { name } | SourceKind::AudioIn { name } => {
+                        SourceKind::Device { name, mode, audio } => {
+                            ui.label("Gerät");
+                            ui.horizontal(|ui| {
+                                ui.label(name.as_str());
+                                if ui.button("Neu verbinden").clicked() {
+                                    restart = true;
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("Bildgröße");
+                            ui.horizontal(|ui| {
+                                let list = crate::media::modes_of(&ffmpeg, name);
+                                let shown = match &list {
+                                    Some(l) => l.iter().find(|m| m.0 == *mode).map_or("Automatisch".to_string(), |m| m.1.clone()),
+                                    None => "wird gelesen …".into(),
+                                };
+                                egui::ComboBox::from_id_salt("devmode").width(260.0).selected_text(shown).show_ui(ui, |ui| {
+                                    if ui.selectable_label(mode.is_empty(), "Automatisch").clicked() {
+                                        mode.clear();
+                                        restart = true;
+                                    }
+                                    for (id, label) in list.iter().flatten() {
+                                        if ui.selectable_label(mode == id, label).clicked() {
+                                            *mode = id.clone();
+                                            restart = true;
+                                        }
+                                    }
+                                });
+                                if list.is_none() {
+                                    ui.add(egui::Spinner::new());
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("Ton dazu");
+                            let mics = crate::media::sound_inputs(&ffmpeg);
+                            egui::ComboBox::from_id_salt("devsnd").width(260.0).selected_text(if audio.is_empty() { "Kein Ton" } else { audio.as_str() }).show_ui(ui, |ui| {
+                                if ui.selectable_label(audio.is_empty(), "Kein Ton").clicked() {
+                                    audio.clear();
+                                    restart = true;
+                                }
+                                match &mics {
+                                    None => {
+                                        ui.add(egui::Spinner::new());
+                                    }
+                                    Some(l) => {
+                                        for m in l {
+                                            if ui.selectable_label(audio == m, m).clicked() {
+                                                *audio = m.clone();
+                                                restart = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                        }
+                        SourceKind::AudioIn { name } => {
                             ui.label("Gerät");
                             ui.vertical(|ui| {
                                 ui.label(name.as_str());
@@ -2126,13 +2183,10 @@ impl MixerApp {
                 b = b.with_window_level(egui::WindowLevel::AlwaysOnTop);
             }
             let mut close = false;
-            let want_frame = t == 0 && self.capture_out;
             let this = &*self;
-            let grabbed = ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("ausgabe", t)), b, |ctx, _class| {
-                let mut pic = Rect::NOTHING;
+            ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("ausgabe", t)), b, |ctx, _class| {
                 egui::CentralPanel::default().frame(Frame::new().fill(Color32::BLACK)).show(ctx, |ui| {
                     let r = fit(ui.max_rect(), this.settings.aspect());
-                    pic = r;
                     this.draw_output_view(ui.painter(), ui.max_rect(), r, cfg.source, cfg.input, cfg.overlays);
                     if cfg.hide_mouse && ui.rect_contains_pointer(ui.max_rect()) {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
@@ -2141,26 +2195,7 @@ impl MixerApp {
                 if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape)) {
                     close = true;
                 }
-                if want_frame && super::can_grab(ctx) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-                }
-                let shot = ctx.input(|i| {
-                    i.raw.events.iter().find_map(|e| match e {
-                        egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                        _ => None,
-                    })
-                });
-                shot.map(|img| (img, pic, ctx.pixels_per_point()))
             });
-            if want_frame {
-                self.capture_out = false;
-            }
-            if let Some((img, pic, ppp)) = grabbed {
-                let crop = crop_px(pic, ppp, img.size);
-                for c in self.capture.iter().chain(self.replay_cap.iter()) {
-                    c.submit(img.clone(), crop);
-                }
-            }
             if close {
                 self.fullscreen_on[t] = false;
             }

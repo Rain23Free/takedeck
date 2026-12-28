@@ -13,6 +13,7 @@
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 pub mod painter;
+pub mod takedeck;
 pub use glow;
 pub use painter::{CallbackFn, Painter, PainterError};
 mod misc_util;
