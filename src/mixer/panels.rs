@@ -205,6 +205,14 @@ impl MixerApp {
                     self.show_help = true;
                     ui.close();
                 }
+                if ui.button("Nach Updates suchen …").clicked() {
+                    self.open_update();
+                    ui.close();
+                }
+                if ui.button("Fehler melden …").clicked() {
+                    self.open_report();
+                    ui.close();
+                }
                 if ui.button("Info").clicked() {
                     self.open_settings(Page::Ueber);
                     ui.close();
@@ -224,6 +232,7 @@ impl MixerApp {
                         .monospace()
                         .color(Color32::from_gray(190)),
                 );
+                self.ui_update_button(ui);
             });
         });
     }

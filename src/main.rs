@@ -14,8 +14,10 @@ mod midi;
 mod mixer;
 mod netvideo;
 mod ptz;
+mod report;
 mod sdi;
 mod settings;
+mod setup;
 mod social;
 mod sources;
 mod streamcfg;
@@ -25,6 +27,7 @@ mod vcam;
 mod files;
 mod pool;
 mod tie;
+mod update;
 mod vst;
 mod warp;
 mod web;
@@ -61,6 +64,9 @@ fn main() -> eframe::Result<()> {
     if helper(&args[1..]) {
         return Ok(());
     }
+    if setup::run(&args[1..]) {
+        return Ok(());
+    }
     let mut screenshot: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
@@ -71,10 +77,15 @@ fn main() -> eframe::Result<()> {
         i += 1;
     }
 
+    let (size, at) = start_place();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1600.0, 900.0])
-        .with_min_inner_size([1100.0, 680.0])
-        .with_title("TakeDeck – Live-Bildmischer");
+        .with_inner_size(size)
+        .with_min_inner_size([1100f32.min(size[0]), 680f32.min(size[1])])
+        .with_title("TakeDeck – Live-Bildmischer")
+        .with_icon(symbol());
+    if let Some(at) = at {
+        viewport = viewport.with_position(at);
+    }
     if screenshot.is_some() {
         viewport = viewport.with_active(false);
         #[cfg(windows)]
@@ -99,7 +110,9 @@ fn main() -> eframe::Result<()> {
     }
 
     stay_awake();
-    eframe::run_native(
+    let crash = if screenshot.is_none() { report::begin() } else { None };
+    let watched = screenshot.is_none();
+    let end = eframe::run_native(
         "TakeDeck",
         options,
         Box::new(move |cc| {
@@ -107,9 +120,67 @@ fn main() -> eframe::Result<()> {
                 eframe::egui_glow::takedeck::init(gl);
             }
             more_signs(&cc.egui_ctx);
-            Ok(Box::new(mixer::MixerApp::new(cc, screenshot)))
+            Ok(Box::new(mixer::MixerApp::new(cc, screenshot, crash)))
         }),
-    )
+    );
+    if watched {
+        report::end();
+    }
+    if let Err(e) = &end {
+        tell_plain(&format!("Das Fenster von TakeDeck ließ sich nicht öffnen.\n\nMeist hilft ein aktueller Treiber der Grafikkarte (OpenGL wird gebraucht).\n\nMeldung: {e}"));
+    }
+    end
+}
+
+/// The program's picture for windows and the task bar.
+pub fn symbol() -> egui::IconData {
+    let i = image::load_from_memory(include_bytes!("../assets/takedeck.png")).map(|i| i.to_rgba8()).unwrap_or_default();
+    egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() }
+}
+
+#[cfg(windows)]
+fn plain(text: &str, kind: u32) -> i32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(w: isize, text: *const u16, title: *const u16, kind: u32) -> i32;
+    }
+    let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    // SAFETY: both texts end in 0 and live through the call.
+    unsafe { MessageBoxW(0, w(text).as_ptr(), w("TakeDeck").as_ptr(), kind) }
+}
+#[cfg(not(windows))]
+fn plain(text: &str, _: u32) -> i32 {
+    eprintln!("{text}");
+    0
+}
+/// A plain message of the system, for when there is no window of our own.
+pub fn tell_plain(text: &str) {
+    plain(text, 0x40);
+}
+/// The same as a question; true = yes.
+pub fn ask_plain(text: &str) -> bool {
+    plain(text, 0x24) == 6
+}
+
+/// Size and place of the window at the start: in the middle of what the taskbar leaves free.
+fn start_place() -> ([f32; 2], Option<[f32; 2]>) {
+    let want = [1600.0f32, 900.0];
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn SystemParametersInfoW(action: u32, param: u32, data: *mut std::ffi::c_void, flags: u32) -> i32;
+        }
+        let mut r = [0i32; 4];
+        // asked before the window library announces itself as scale-aware: the answer is in unscaled points
+        if unsafe { SystemParametersInfoW(0x30, 0, r.as_mut_ptr().cast(), 0) } != 0 && r[2] > r[0] && r[3] > r[1] {
+            let (w, h) = ((r[2] - r[0]) as f32, (r[3] - r[1]) as f32);
+            // frame and title bar
+            let size = [want[0].min(w - 16.0), want[1].min(h - 40.0)];
+            return (size, Some([r[0] as f32 + (w - size[0] - 16.0) / 2.0, r[1] as f32 + (h - size[1] - 40.0) / 2.0]));
+        }
+    }
+    (want, None)
 }
 
 /// Arrows, dots and other signs the built-in letters lack come from the Windows symbol font.

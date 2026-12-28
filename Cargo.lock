@@ -3494,6 +3494,7 @@ dependencies = [
  "nnnoiseless",
  "rcgen",
  "rfd",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

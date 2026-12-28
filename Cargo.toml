@@ -19,6 +19,7 @@ cpal = "0.16"
 midir = "0.10"
 libloading = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ring = "0.17"
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 nnnoiseless = { version = "0.5.2", default-features = false }
 calamine = { version = "0.40.0", default-features = false }

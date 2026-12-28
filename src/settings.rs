@@ -113,7 +113,7 @@ pub fn mv_tiles(layout: usize, area: egui::Rect, ar: f32) -> Vec<(egui::Rect, i3
         6 => {
             let h = ((area.width() - gap) / 2.0 / ar).min(area.height());
             let y = area.center().y - h / 2.0;
-            top_two(egui::Rect::from_min_max(pos2(area.left(), y), area.max), 1.0, &mut out);
+            top_two(egui::Rect::from_min_max(egui::pos2(area.left(), y), area.max), 1.0, &mut out);
         }
         _ => {}
     }
@@ -1057,6 +1057,8 @@ pub struct Settings {
     pub warn_close_recording: bool,
     pub warn_remove_live: bool,
     pub warn_disk: bool,
+    /// Ask for a new version at the start.
+    pub update_check: bool,
     pub warn_dropped: bool,
 }
 
@@ -1181,6 +1183,7 @@ impl Default for Settings {
             warn_close_recording: true,
             warn_remove_live: true,
             warn_disk: true,
+            update_check: true,
             warn_dropped: false,
         }
     }
@@ -1730,26 +1733,35 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
                             o.sdi = !o.sdi;
                             // choose the card right away
                             o.open |= o.sdi;
+                            if o.open {
+                                ui.data_mut(|d| d.insert_temp(egui::Id::new("ausgang_zeigen"), i));
+                            }
                         }
                     });
                     if ui.button("⚙").on_hover_text("Ton, Transparenz, Auflösung, OMT-Qualität, SDI- und SRT-Einstellungen").clicked() {
                         o.open = !o.open;
+                        if o.open {
+                            ui.data_mut(|d| d.insert_temp(egui::Id::new("ausgang_zeigen"), i));
+                        }
                     }
                     ui.add(egui::TextEdit::singleline(&mut o.label).desired_width(130.0).hint_text("z. B. Regie"));
                     let st = info.out_states.get(i).map_or("", |s| s.as_str());
                     ui.label(RichText::new(st).small());
                     ui.end_row();
-                    if o.open {
-                        ui.label("");
-                        output_details(ui, i, o, advanced, info.hw_encoder);
-                        ui.label("");
-                        ui.label("");
-                        ui.label("");
-                        ui.label("");
-                        ui.end_row();
-                    }
                 }
             });
+            // below the table: inside a row they would push it apart
+            for (i, o) in s.outputs.iter_mut().enumerate().skip(first).take(4).filter(|(_, o)| o.open) {
+                ui.add_space(6.0);
+                let top = ui.cursor().top();
+                output_details(ui, i, o, advanced, info.hw_encoder);
+                let id = egui::Id::new("ausgang_zeigen");
+                if ui.data(|d| d.get_temp::<usize>(id)) == Some(i) {
+                    ui.data_mut(|d| d.remove::<usize>(id));
+                    let r = egui::Rect::from_min_max(egui::pos2(ui.min_rect().left(), top), ui.min_rect().right_bottom());
+                    ui.scroll_to_rect(r, Some(egui::Align::TOP));
+                }
+            }
             ui.add_space(8.0);
             egui::Grid::new("g_out_extra").num_columns(3).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
                 ui.label("");

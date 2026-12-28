@@ -10,6 +10,7 @@ mod multirec;
 mod playlistwin;
 mod replaywin;
 mod tools;
+mod service;
 mod convwin;
 mod datawin;
 mod socialwin;
@@ -402,6 +403,9 @@ pub struct MixerApp {
     editing: Option<u32>,
     confirm: Option<Confirm>,
     allow_close: bool,
+    /// Clicks played by tests: place, pressed or let go.
+    test_clicks: std::collections::VecDeque<Option<(egui::Pos2, bool)>>,
+    service: service::Service,
     draft: Option<Settings>,
     page: Page,
     capture_key: Option<usize>,
@@ -587,7 +591,7 @@ struct NetOut {
 type DeviceList = Result<(Vec<String>, Vec<String>), String>;
 
 impl MixerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>, crash: Option<String>) -> Self {
         // the check picture always uses the built-in defaults
         let settings = if screenshot.is_some() { Settings::default() } else { Settings::load() };
         setup_style(&cc.egui_ctx, settings.style);
@@ -721,6 +725,8 @@ impl MixerApp {
             editing: None,
             confirm: None,
             allow_close: false,
+            test_clicks: Default::default(),
+            service: service::Service { crash_hint: crash.is_some(), crash, ..Default::default() },
             draft: None,
             page: Page::Darstellung,
             capture_key: None,
@@ -871,7 +877,9 @@ impl MixerApp {
     }
 
     fn say(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), self.now));
+        let msg = msg.into();
+        crate::report::said(&msg);
+        self.toast = Some((msg, self.now));
     }
 
     fn load_image(&mut self, id: u32, path: String) {
@@ -3402,6 +3410,8 @@ impl MixerApp {
                 self.tools.show_shortcuts = false;
                 self.tools.show_stats = false;
                 self.tools.show_diag = false;
+                self.service.show_update = false;
+                self.service.show_report = false;
                 self.tools.show_buses = false;
                 self.conv.show_convert = false;
                 self.conv.show_tools = false;
@@ -3438,6 +3448,8 @@ impl MixerApp {
             }
             "neu" => self.show_add = true,
             "hilfe" => self.show_help = true,
+            "update" => self.open_update(),
+            "bericht" => self.open_report(),
             "stream" => self.show_stream = true,
             "mehrfach" => self.show_single = true,
             "ablauf" => self.show_playlist = true,
@@ -3655,6 +3667,10 @@ impl MixerApp {
             // only when trying things out: picture of the program window
             "_foto" if std::env::var("TAKEDECK_CONFIG_DIR").is_ok() => self.test_photo = true,
             "_zeige" if std::env::var("TAKEDECK_CONFIG_DIR").is_ok() => self.show_for_test(w.get(1).copied().unwrap_or(""), num(2).unwrap_or(0)),
+            "_klick" if std::env::var("TAKEDECK_CONFIG_DIR").is_ok() => {
+                let p = pos2(num(1).unwrap_or(0) as f32, num(2).unwrap_or(0) as f32);
+                self.test_clicks.extend([None, Some((p, true)), Some((p, false))]);
+            }
             "wiederholung" => self.replay_cmd(&w[1..])?,
             "mischung" => {
                 // mischung N schnitt | blende [ms] | vorschau Q | sendung Q
@@ -4492,12 +4508,18 @@ impl MixerApp {
         if self.now - self.last_autosave < self.settings.autosave_min.max(1) as f64 * 60.0 {
             return;
         }
+        let _ = self.save_backup();
+    }
+
+    /// Writes the safety copy of the project now.
+    fn save_backup(&mut self) -> Result<(), String> {
         self.last_autosave = self.now;
         let dir = settings::config_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(s) = serde_json::to_string(&self.project()) {
-            let _ = std::fs::write(dir.join("autosave.takedeck"), s);
-        }
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let s = serde_json::to_string(&self.project()).map_err(|e| e.to_string())?;
+        // first beside, then swapped: a crash in between leaves the old copy
+        let new = dir.join("autosave.neu");
+        std::fs::write(&new, s).and_then(|_| std::fs::rename(&new, dir.join("autosave.takedeck"))).map_err(|e| e.to_string())
     }
 
     // ---------------------------------------------------------------- per frame
@@ -4768,6 +4790,13 @@ impl Drop for MixerApp {
 }
 
 impl eframe::App for MixerApp {
+    fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(Some((pos, pressed))) = self.test_clicks.pop_front() {
+            raw.events.push(egui::Event::PointerMoved(pos));
+            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.keep_pace();
         self.tick(ctx);

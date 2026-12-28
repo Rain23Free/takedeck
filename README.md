@@ -37,9 +37,19 @@ anderer Bildmischer-Programme.
 
 ## Herunterladen
 
-Die fertige Fassung liegt unter **Releases** als ZIP: entpacken, `takedeck.exe` starten.
-`libomt.dll` und `libvmx.dll` müssen im selben Ordner bleiben. Für Aufnahme und Streaming wird
-`ffmpeg` gebraucht.
+Unter **Releases** liegt `TakeDeck-…-Setup.exe`: herunterladen, starten, „Installieren“ klicken. Es installiert nur für
+das eigene Benutzerkonto und braucht keine Administratorrechte. Wer nichts installieren möchte, nimmt das ZIP: entpacken,
+`takedeck.exe` starten (`libomt.dll` und `libvmx.dll` müssen im selben Ordner bleiben).
+
+Das Setup ist nicht mit einem gekauften Zertifikat signiert. Windows zeigt deshalb beim ersten Start eventuell
+„Der Computer wurde durch Windows geschützt“ → „Weitere Informationen“ → „Trotzdem ausführen“.
+
+Für Videos, Aufnahme und Streaming wird das kostenlose Werkzeug [ffmpeg](https://ffmpeg.org/download.html) gebraucht.
+
+**Updates:** Hilfe → „Nach Updates suchen“. Beim Start fragt TakeDeck bei GitHub nach einer neuen Version (abschaltbar);
+installiert wird nur nach einem Klick und nie während einer Aufnahme oder eines Livestreams.
+
+**Fehler melden:** Hilfe → „Fehler melden“. Der Bericht ist vorher ganz zu sehen und wird nie von selbst gesendet.
 
 ## Selbst bauen
 
@@ -48,6 +58,7 @@ cargo build --release
 ```
 
 Ergebnis: `target\release\takedeck.exe` (die beiden OMT-Bibliotheken werden beim Bau daneben gelegt).
+Setup: `bash tools/setup-bauen.sh` (Git Bash).
 
 ## Lizenzen
 

@@ -97,6 +97,7 @@ impl MixerApp {
         self.ui_stats(ctx);
         self.ui_scopes(ctx);
         self.ui_diag(ctx);
+        self.ui_service(ctx);
     }
 
     pub(super) fn open_web_remote(&mut self) {
@@ -474,10 +475,8 @@ impl MixerApp {
         }
     }
 
-    fn ui_diag(&mut self, ctx: &egui::Context) {
-        if !self.tools.show_diag {
-            return;
-        }
+    /// Looks at the computer in the background (once).
+    pub(super) fn start_diag(&mut self) {
         if self.tools.diag.is_none() {
             let slot = Arc::new(Mutex::new(None));
             self.tools.diag = Some(slot.clone());
@@ -511,6 +510,13 @@ impl MixerApp {
                 *slot.lock().unwrap() = Some(lines.join("\n"));
             });
         }
+    }
+
+    fn ui_diag(&mut self, ctx: &egui::Context) {
+        if !self.tools.show_diag {
+            return;
+        }
+        self.start_diag();
         let text = self.tools.diag.as_ref().and_then(|d| d.lock().unwrap().clone());
         let mut open = true;
         let mut again = false;
