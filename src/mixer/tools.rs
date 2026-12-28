@@ -134,7 +134,7 @@ impl MixerApp {
                 ui.end_row();
                 for k in 0..audio::N_BUS {
                     ui.label(RichText::new(["A", "B", "C", "D", "E", "F", "G"][k]).strong());
-                    ui.add(egui::TextEdit::singleline(&mut self.audio_outs.bus_names[k]).hint_text(audio::BUS_NAMES[k]).desired_width(120.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.audio_outs.bus_names[k]).hint_text(audio::BUS_NAMES[k]).desired_width(120.0).min_size(vec2(110.0, 0.0)));
                     ui.checkbox(&mut self.audio_outs.bus_shown[k], "");
                     let dev = &mut self.settings.bus_devices[k];
                     let shown = if dev.is_empty() { "aus".to_string() } else { dev.clone() };

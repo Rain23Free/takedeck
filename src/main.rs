@@ -68,6 +68,21 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "TakeDeck",
         options,
-        Box::new(move |cc| Ok(Box::new(mixer::MixerApp::new(cc, screenshot)))),
+        Box::new(move |cc| {
+            more_signs(&cc.egui_ctx);
+            Ok(Box::new(mixer::MixerApp::new(cc, screenshot)))
+        }),
     )
+}
+
+/// Arrows, dots and other signs the built-in letters lack come from the Windows symbol font.
+fn more_signs(ctx: &egui::Context) {
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let Ok(data) = std::fs::read(std::path::Path::new(&dir).join("Fonts").join("seguisym.ttf")) else { return };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("zeichen".into(), std::sync::Arc::new(egui::FontData::from_owned(data)));
+    for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(fam).or_default().push("zeichen".into());
+    }
+    ctx.set_fonts(fonts);
 }

@@ -1927,7 +1927,7 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
                 rlabel(ui, "Speicherort:");
                 ui.horizontal(|ui| {
                     let shown = if s.rec_folder.is_empty() { "Videos\\TakeDeck bzw. Bilder\\TakeDeck (Standard)".to_string() } else { s.rec_folder.clone() };
-                    ui.add(egui::Label::new(shown).truncate()).on_hover_text(&s.rec_folder);
+                    ui.add_sized([300.0, 18.0], egui::Label::new(shown).truncate()).on_hover_text(&s.rec_folder);
                     if ui.button("Ordner wählen …").clicked() {
                         req.pick_rec_folder = true;
                     }
@@ -2162,6 +2162,18 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
                 ui.end_row();
                 rlabel(ui, "Signallicht:");
                 ui.label(RichText::new(format!("{url}/tally")).monospace());
+                ui.end_row();
+                rlabel(ui, "Text-Steuerung:");
+                ui.horizontal(|ui| {
+                    let mut on = s.line_port > 0;
+                    if ui.checkbox(&mut on, "für Tastenpulte und eigene Programme").on_hover_text("Eine Zeile je Befehl über eine Netzwerk-Verbindung (TCP). ABO meldet jede Änderung von selbst, ZUSTAND gibt alles als JSON aus.").changed() {
+                        s.line_port = if on { 8089 } else { 0 };
+                    }
+                    if on {
+                        ui.label("Port");
+                        ui.add(egui::DragValue::new(&mut s.line_port).range(1024..=65535));
+                    }
+                });
                 ui.end_row();
                 if !info.web_error.is_empty() {
                     rlabel(ui, "Problem:");
@@ -2491,7 +2503,7 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
             ui.label(RichText::new("TakeDeck").size(26.0).strong().color(Color32::from_rgb(120, 180, 255)));
             ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
             ui.add_space(8.0);
-            ui.label("Eigener Live-Bildmischer: Kameras, Mikrofone, Video- und Musikdateien, Bildschirm, Netzwerk-Streams, Bilder, Diashow, Titel, Laufschrift, Countdown, Bild-im-Bild, Wiederholung · 10 Übergänge inkl. Stinger · 8 Einblendungen · Tonmischer mit Bus A/B, Vorhören, Rauschsperre, Kompressor, Lärmunterdrückung, Effekten · Aufnahme, Mehrfach-Aufnahme, Livestream mit Verzögerung, SRT-Ausgänge · Fernsteuerung und Signallicht im Browser · Schwenkkameras (VISCA) · Abläufe, Automatik-Regeln, Ablaufliste.");
+            ui.label(format!("Eigener Live-Bildmischer: Kameras, Mikrofone, Video- und Musikdateien, Bildschirm, bewegte Webseiten, Netzwerk-Streams, Bilder, Diashow, Titel, Laufschrift, Countdown, Bild-im-Bild · {} Übergänge und 8 Stinger · 8 Einblendungen · Wiederholung mit mehreren Kameras und Zeitlupe · Greenscreen, Farbkorrektur und Farbtabellen (LUT) · Tonmischer mit 7 Bussen, Rauschsperre, Kompressor, Lärmunterdrückung und Lautheitsmessung · Messgeräte für Bild und Ton · Aufnahme, Mehrfach-Aufnahme, Livestream an 5 Ziele, 8 Netzwerk-Ausgänge, virtuelle Kamera · Fernsteuerung und Signallicht im Browser, Text-Steuerung, MIDI · Schwenkkameras (VISCA) · Abläufe mit Bedingungen, Automatik-Regeln, Ablaufliste.", crate::mixer::trans_count()));
             ui.label("Gebaut mit Rust und egui.");
             ui.add_space(8.0);
             note(ui, &format!("Einstellungen liegen in: {}", Settings::file().display()));
@@ -2504,7 +2516,7 @@ const CMD_TIP: &str = "Ein oder mehrere Befehle, getrennt durch „;“. Alle Be
 
 fn command_field(ui: &mut egui::Ui, action: ShortAction, cmd: &mut String) {
     if action == ShortAction::Command {
-        ui.add(egui::TextEdit::singleline(cmd).desired_width(230.0).hint_text(CMD_HINT)).on_hover_text(CMD_TIP);
+        ui.add(egui::TextEdit::singleline(cmd).desired_width(230.0).min_size(vec2(230.0, 0.0)).hint_text(CMD_HINT)).on_hover_text(CMD_TIP);
     } else {
         ui.label("");
     }

@@ -91,6 +91,10 @@ enum TransKind {
     Merge,
 }
 
+pub fn trans_count() -> usize {
+    TransKind::ALL.len()
+}
+
 impl TransKind {
     const ALL: [TransKind; 25] = [
         TransKind::Fade,
@@ -3324,6 +3328,58 @@ impl MixerApp {
         self.capture_key = None;
     }
 
+    /// Only when trying things out (own settings folder): opens a window without the mouse.
+    fn show_for_test(&mut self, what: &str, n: usize) {
+        match what {
+            "zu" => {
+                self.draft = None;
+                self.editing = None;
+                self.designing = None;
+                self.fx_window = None;
+                (self.show_add, self.show_help, self.show_stream, self.show_single, self.show_playlist, self.show_mixes) = Default::default();
+                self.tools.show_shortcuts = false;
+                self.tools.show_stats = false;
+                self.tools.show_diag = false;
+                self.tools.show_buses = false;
+                self.conv.show_convert = false;
+                self.conv.show_tools = false;
+                self.data.show = false;
+                self.social.show = false;
+                self.scopes.show = false;
+                self.replays.show = false;
+            }
+            "seite" => {
+                if let Some(p) = Page::ALL.get(n) {
+                    self.open_settings(*p);
+                }
+            }
+            "quelle" => {
+                self.editing = self.preview;
+                self.edit_tab = n;
+            }
+            "ton" => self.fx_window = Some(FxTarget::Out(0)),
+            "neu" => self.show_add = true,
+            "hilfe" => self.show_help = true,
+            "stream" => self.show_stream = true,
+            "mehrfach" => self.show_single = true,
+            "ablauf" => self.show_playlist = true,
+            "mischungen" => self.show_mixes = true,
+            "kurz" => self.tools.show_shortcuts = true,
+            "statistik" => self.tools.show_stats = true,
+            "diagnose" => self.tools.show_diag = true,
+            "busse" => self.tools.show_buses = true,
+            "umwandeln" => self.conv.show_convert = true,
+            "werkzeuge" => self.conv.show_tools = true,
+            "daten" => self.data.show = true,
+            "kommentare" => self.social.show = true,
+            "messen" => self.scopes.show = true,
+            "szenen" => self.replays.show = true,
+            "titel" => self.designing = self.preview,
+            "kanal" => self.open_overlay_cfg(n),
+            _ => {}
+        }
+    }
+
     fn run_action(&mut self, a: ShortAction, cmd: &str) {
         match a {
             ShortAction::Command => self.run_commands(cmd),
@@ -3476,6 +3532,7 @@ impl MixerApp {
             "momentaufnahme" => self.want_snapshot = true,
             // only when trying things out: picture of the program window
             "_foto" if std::env::var("TAKEDECK_CONFIG_DIR").is_ok() => self.test_photo = true,
+            "_zeige" if std::env::var("TAKEDECK_CONFIG_DIR").is_ok() => self.show_for_test(w.get(1).copied().unwrap_or(""), num(2).unwrap_or(0)),
             "wiederholung" => self.replay_cmd(&w[1..])?,
             "mischung" => {
                 // mischung N schnitt | blende [ms] | vorschau Q | sendung Q
