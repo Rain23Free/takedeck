@@ -97,6 +97,51 @@ fn read(json: &[u8], files_at: &str) -> Result<Release, String> {
     Ok(r)
 }
 
+/// One line of the news, without the signs of the web page's markup.
+#[derive(Debug, PartialEq)]
+pub enum Line {
+    Head(String),
+    Point(String),
+    Text(String),
+}
+
+/// `[words](address)` becomes `words`; stars and back-ticks go.
+fn plain(t: &str) -> String {
+    let (mut out, mut rest) = (String::new(), t);
+    while let Some(a) = rest.find('[') {
+        let link = rest[a..].find("](").and_then(|m| rest[a + m..].find(')').map(|z| (a + m, a + m + z)));
+        let Some((m, z)) = link else { break };
+        out.push_str(&rest[..a]);
+        out.push_str(&rest[a + 1..m]);
+        rest = &rest[z + 1..];
+    }
+    out.push_str(rest);
+    out.replace("**", "").replace('`', "").trim().to_string()
+}
+
+/// The news for the window: from the heading "Neu" on (before it stands how to install), without checksums.
+pub fn news(notes: &str) -> Vec<Line> {
+    let mut all = Vec::new();
+    for l in notes.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("SHA-256")) {
+        let text = plain(l.trim_start_matches('#'));
+        if text.is_empty() {
+            continue;
+        }
+        let bold = l.len() > 4 && l.starts_with("**") && l.ends_with("**") && l.matches("**").count() == 2;
+        all.push(if l.starts_with('#') || bold {
+            Line::Head(text)
+        } else if let Some(p) = l.strip_prefix("- ").or(l.strip_prefix("* ")) {
+            Line::Point(plain(p))
+        } else {
+            Line::Text(text)
+        });
+    }
+    if let Some(k) = all.iter().position(|l| matches!(l, Line::Head(h) if h.starts_with("Neu"))) {
+        all.drain(..k);
+    }
+    all
+}
+
 fn sha256(file: &std::path::Path) -> std::io::Result<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(file)?;
@@ -208,6 +253,15 @@ fn fetch(r: &Release, state: &Mutex<State>, stop: &AtomicBool) -> Result<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn news_without_markup() {
+        let t = "**Installieren:** `a.exe` starten.\n\n**Neu**\n- Setup mit [Hilfe](https://x.org/a) und `Taste`\n* zwei [offen\n\n## Behoben\n**Umstieg:** von Hand\n\nSHA-256 ZIP: ab";
+        let (h, p, x) = (|s: &str| Line::Head(s.into()), |s: &str| Line::Point(s.into()), |s: &str| Line::Text(s.into()));
+        assert_eq!(news(t), [h("Neu"), p("Setup mit Hilfe und Taste"), p("zwei [offen"), h("Behoben"), x("Umstieg: von Hand")]);
+        assert_eq!(news("nur Text"), [x("nur Text")]);
+        assert!(news("").is_empty() && news("**\n****\n#").is_empty());
+    }
 
     #[test]
     fn versions_and_answers() {

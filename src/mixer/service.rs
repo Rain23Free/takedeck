@@ -102,8 +102,30 @@ impl MixerApp {
             ui.add_space(6.0);
             let news = |ui: &mut egui::Ui, r: &crate::update::Release| {
                 ui.label(RichText::new(format!("Version {} ist da", r.version)).size(18.0).strong().color(Color32::from_rgb(120, 180, 255)));
-                if !r.notes.trim().is_empty() {
-                    egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| ui.label(r.notes.trim()));
+                let lines = crate::update::news(&r.notes);
+                if !lines.is_empty() {
+                    egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+                        use crate::update::Line;
+                        for (i, l) in lines.iter().enumerate() {
+                            match l {
+                                Line::Head(t) => {
+                                    if i > 0 {
+                                        ui.add_space(6.0);
+                                    }
+                                    ui.label(RichText::new(t).strong());
+                                }
+                                Line::Point(t) => {
+                                    ui.horizontal_top(|ui| {
+                                        ui.label("•");
+                                        ui.add(egui::Label::new(t).wrap());
+                                    });
+                                }
+                                Line::Text(t) => {
+                                    ui.label(t);
+                                }
+                            }
+                        }
+                    });
                 }
                 ui.add_space(6.0);
             };
