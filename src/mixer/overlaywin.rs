@@ -212,7 +212,7 @@ impl MixerApp {
                 for k in 0..8 {
                     let on = self.overlays[k].id.is_some();
                     let t = RichText::new(format!(" {} ", k + 1)).strong();
-                    let b = egui::Button::new(if on { t.color(Color32::WHITE) } else { t }).selected(k == ch).fill(if on { Color32::from_rgb(150, 60, 40) } else { Color32::from_gray(45) });
+                    let b = egui::Button::new(if on { t.color(Color32::WHITE) } else { t }).selected(k == ch).fill(if on { Color32::from_rgb(150, 60, 40) } else if k == ch { ui.visuals().selection.bg_fill } else { Color32::from_gray(45) }).stroke(if k == ch { Stroke::new(1.5_f32, Color32::WHITE) } else { Stroke::NONE });
                     if ui.add(b).on_hover_text(if on { "zurzeit eingeblendet" } else { "frei" }).clicked() {
                         self.ovwin.ch = k;
                     }

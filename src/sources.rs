@@ -1090,7 +1090,7 @@ fn draw_kind(p: &Painter, r: Rect, inp: &Input, alpha: f32, t: f64) {
             } else {
                 let msg = inp.load_error.clone().unwrap_or_else(|| format!("Bild kommt in {secs:.1} s …"));
                 let pc = painter_clip(p, r.shrink(4.0));
-                pc.text(r.center(), Align2::CENTER_CENTER, msg, font(r, 0.05), a(Color32::LIGHT_GRAY));
+                text_block(&pc, r.center(), msg, font(r, 0.05), a(Color32::LIGHT_GRAY));
             }
         }
         SourceKind::Replay { speed, .. } => {
@@ -1111,7 +1111,7 @@ fn draw_kind(p: &Painter, r: Rect, inp: &Input, alpha: f32, t: f64) {
             }
             let msg = inp.load_error.clone().unwrap_or_else(|| if url.trim().is_empty() { "Webseite: Adresse eintragen (⚙)".into() } else { "Webseite wird geladen …".into() });
             let pc = painter_clip(p, r.shrink(4.0));
-            pc.text(r.center(), Align2::CENTER_CENTER, msg, font(r, 0.05), a(Color32::LIGHT_GRAY));
+            text_block(&pc, r.center(), msg, font(r, 0.05), a(Color32::LIGHT_GRAY));
         }
         SourceKind::Web { .. } => {
             let tex = inp.texture.as_ref().unwrap();
@@ -1130,7 +1130,7 @@ fn draw_kind(p: &Painter, r: Rect, inp: &Input, alpha: f32, t: f64) {
                 let band = Rect::from_min_max(at(0.0, 0.38), at(1.0, 0.62));
                 p.rect_filled(band, 0.0, a(Color32::from_black_alpha(200)));
                 let pc = painter_clip(p, band.shrink(4.0));
-                pc.text(band.center(), Align2::CENTER_CENTER, err, font(r, 0.05), a(Color32::from_rgb(240, 130, 130)));
+                text_block(&pc, band.center(), err.clone(), font(r, 0.05), a(Color32::from_rgb(240, 130, 130)));
             } else if inp.texture.is_none() {
                 let c = pos2(r.center().x, r.top() + h * 0.4);
                 let rad = h * 0.1;
@@ -1315,6 +1315,14 @@ pub fn studio(p: &Painter, r: Rect, style: usize, alpha: f32, t: f64, screen: im
     let desk = Rect::from_min_max(at(0.5, 0.8), at(0.98, 1.0));
     vgrad(p, desk, a(desk_a), a(desk_b));
     p.rect_filled(Rect::from_min_max(desk.left_top(), pos2(desk.right(), desk.top() + h * 0.012)), 0.0, a(glow.gamma_multiply(0.8)));
+}
+
+/// Text around `c` that breaks into lines instead of running out of the picture.
+fn text_block(p: &Painter, c: egui::Pos2, text: String, f: FontId, col: Color32) {
+    let mut job = egui::text::LayoutJob::simple(text, f, col, p.clip_rect().width().max(8.0) * 0.96);
+    job.halign = egui::Align::Center;
+    let g = p.layout_job(job);
+    p.galley(pos2(c.x, c.y - g.size().y / 2.0), g, col);
 }
 
 fn painter_clip(p: &Painter, r: Rect) -> Painter {

@@ -12,6 +12,7 @@ pub(crate) struct InStat {
     pub received: u64,
     /// Pictures that came from the source but were never shown (replaced before drawing).
     pub skipped: u64,
+    last_missed: u64,
     /// Times the source started again (file looped, camera reconnected).
     pub restarts: u64,
     window_start: f64,
@@ -57,11 +58,13 @@ impl MixerApp {
                 st.restarts += 1;
                 st.last_seq = 0;
             }
+            if f.missed < st.last_missed {
+                st.last_missed = 0;
+            }
+            st.skipped += f.missed - st.last_missed;
+            st.last_missed = f.missed;
             if s > st.last_seq {
                 let d = s - st.last_seq;
-                if st.last_seq > 0 && d > 1 {
-                    st.skipped += d - 1;
-                }
                 st.received += d;
                 st.window_frames += d;
                 st.last_seq = s;

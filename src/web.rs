@@ -194,7 +194,9 @@ impl WebServer {
                             let (state, cmds, pw, stop) = (state.clone(), cmds.clone(), pw.clone(), stop.clone());
                             std::thread::spawn(move || {
                                 let _ = s.set_nonblocking(false);
+                                let end = s.try_clone();
                                 lines(s, &state, &cmds, &pw, &stop);
+                                hang_up(end);
                             });
                         }
                         Err(_) => std::thread::sleep(Duration::from_millis(40)),
@@ -220,7 +222,9 @@ impl WebServer {
                             std::thread::spawn(move || {
                                 let _ = s.set_nonblocking(false);
                                 let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                                let end = s.try_clone();
                                 handle(s, &state, &cmds, &pw);
+                                hang_up(end);
                             });
                         }
                         Err(_) => std::thread::sleep(Duration::from_millis(40)),
@@ -229,6 +233,14 @@ impl WebServer {
             });
         }
         WebServer { stop, port, line_port, password, error }
+    }
+}
+
+/// Ends a connection for certain: an ffmpeg started at the same moment may have inherited it from
+/// Windows, and then closing alone would leave the other side waiting.
+fn hang_up(s: std::io::Result<TcpStream>) {
+    if let Ok(s) = s {
+        let _ = s.shutdown(std::net::Shutdown::Write);
     }
 }
 

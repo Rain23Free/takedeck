@@ -268,6 +268,8 @@ pub struct Feed {
     sh: Arc<FeedShared>,
     /// Pictures received so far.
     pub seq: Arc<AtomicU64>,
+    /// Pictures left out because the next one was already due.
+    pub missed: u64,
     paced: bool,
     /// Mixer time of the first picture; when it was stopped; number of the picture shown.
     t0: Option<f64>,
@@ -309,7 +311,7 @@ impl Feed {
                 sh.ended.store(true, Ordering::Relaxed);
             });
         }
-        Feed { sh, seq, paced, t0: None, hold: None, shown: 0, started: Instant::now() }
+        Feed { sh, seq, missed: 0, paced, t0: None, hold: None, shown: 0, started: Instant::now() }
     }
 
     fn run(ffmpeg: &str, mut job: Job, sh: &FeedShared, seq: &AtomicU64) -> Result<(), String> {
@@ -508,6 +510,7 @@ impl Feed {
             // live: one after the other, but never fall behind
             while q.len() > 2 {
                 q.pop_front();
+                self.missed += 1;
             }
             let img = q.pop_front();
             if img.is_some() && self.t0.is_none() {
@@ -541,6 +544,7 @@ impl Feed {
         while self.shown < want {
             let Some(i) = q.pop_front() else { break };
             self.shown += 1;
+            self.missed += img.is_some() as u64;
             img = Some(i);
         }
         img

@@ -310,6 +310,7 @@ fn omt_lib() -> Result<&'static OmtLib, String> {
                 tries.push(up.join("libomt.dll"));
             }
         }
+        #[cfg(any(test, debug_assertions))]
         tries.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor").join("omt").join("libomt.dll"));
         let lib = tries
             .iter()

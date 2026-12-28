@@ -2,7 +2,7 @@
 
 | Baustein | Lizenz | Wo |
 |---|---|---|
-| egui / eframe / egui_glow (Oberfläche) | MIT oder Apache-2.0 | `vendor/egui_glow` ist eine angepasste Kopie (Bild eines minimierten Fensters), Lizenztext in `vendor/egui_glow/LICENSE-MIT` |
+| egui / eframe / egui_glow (Oberfläche) | MIT oder Apache-2.0 | `vendor/egui_glow` (Bild auch bei minimiertem Fenster, Video über die Grafikkarte) und `vendor/eframe` (kein Bremsen beim Minimieren) sind angepasste Kopien, Lizenztext jeweils in `LICENSE-MIT` |
 | Open Media Transport, `libomt.dll` + `libvmx.dll` | MIT | `vendor/omt/`, Lizenztext in `vendor/omt/LICENSE.txt` |
 | alle weiteren Rust-Bibliotheken | jeweils eigene, siehe `Cargo.lock` | werden von cargo geladen |
 
