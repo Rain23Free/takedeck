@@ -109,7 +109,7 @@ impl VstPick {
         }
         let mut choose = false;
         ui.horizontal(|ui| {
-            let busy = self.asked.is_some();
+            let busy = self.asked.as_ref().is_some_and(|a| a.0 == target);
             ui.add_enabled_ui(!busy, |ui| {
                 ui.menu_button("+ VST3-Effekt hinzufügen", |ui| {
                     let files = self.files.get_or_insert_with(crate::vst::find).clone();

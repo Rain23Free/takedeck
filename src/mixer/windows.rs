@@ -1029,7 +1029,7 @@ impl MixerApp {
                             ui.end_row();
                             ui.label("Bild");
                             ui.horizontal(|ui| {
-                                ui.checkbox(live, "live (bewegt)").on_hover_text("Die Seite läuft ständig mit. Ausgeschaltet wird nur alle paar Sekunden ein Foto gemacht – das spart Rechenzeit.");
+                                ui.checkbox(live, "live (bewegt)").on_hover_text("Die Seite läuft ständig mit und bringt auch ihren Ton mit. Ausgeschaltet wird nur alle paar Sekunden ein Foto gemacht – das spart Rechenzeit.");
                                 if !*live {
                                     ui.add(egui::Slider::new(secs, 2.0..=300.0).logarithmic(true).prefix("alle ").suffix(" s"));
                                 }

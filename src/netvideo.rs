@@ -402,12 +402,15 @@ pub fn find_sources(p: Proto) -> Result<Vec<String>, String> {
             }
         }
         Proto::Omt => {
+            static ONE: Mutex<()> = Mutex::new(());
             let l = omt_lib()?;
             let mut out = Vec::new();
             // discovery starts with the first call and needs a moment
             for _ in 0..6 {
                 out.clear();
-                // SAFETY: libomt returns an array of `count` C strings, valid until the next call.
+                // SAFETY: libomt returns an array of `count` C strings, valid until the next call –
+                // so two searches must never overlap.
+                let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
                 unsafe {
                     let mut n = 0i32;
                     let list = (l.discover)(&mut n);

@@ -12,23 +12,25 @@ Eigener Live-Bildmischer für Windows, geschrieben in Rust mit egui.
 
 **Quellen**
 - Kameras, Videos (auch mit Transparenz), Musik, Bilder, Diashow, Bildfolgen, Listen, Bildschirm und Fenster
-- Webseiten live und durchsichtig, Netzwerk-Streams, SRT, OMT, NDI®, Gäste per Browser-Videoanruf
+- Webseiten live, mit Ton und durchsichtig, Netzwerk-Streams, SRT, OMT, NDI®, Gäste per Browser-Videoanruf
 - Titel mit eigenem Titel-Designer, Laufschrift, Uhr, Countdown, Punktestand, Datenquellen, Chat-Kommentare
 - Wiederholungen in Zeitlupe aus mehreren Blickwinkeln, verzögerte Quellen
 
 **Ausgabe**
 - Aufnahme, Mehrfachaufnahme aller Quellen, Livestream zu mehreren Zielen (RTMP/SRT) mit Verzögerung
-- 8 Netzwerk-Ausgänge (SRT, OMT, NDI®), virtuelle Kamera (über den Treiber von OBS Studio), Vollbild-Ausgaben
+- 8 Ausgänge (SDI-Karte, SRT, OMT, NDI®), virtuelle Kamera (über den Treiber von OBS Studio), Vollbild-Ausgaben
 - Läuft auch minimiert in voller Bildrate weiter
 
 **Ton**
-- Mischer mit Summe und 7 Bussen, Klangregler, Kompressor, Gate, Lautheit nach EBU R 128
+- Mischer mit Summe und 7 Bussen, Klangregler, Kompressor, Gate, VST3-Effekte, ASIO-Geräte, Lautheit nach EBU R 128
 
 **Steuerung**
-- Tasten, MIDI-Pulte, Browser (Handy/Tablet), HTTP, Text-Steuerung über TCP, Signallicht, Schwenkkameras
+- Tasten, MIDI-Pulte mit Lämpchen, Browser (Handy/Tablet), HTTP, Text-Steuerung über TCP, Signallicht, Schwenkkameras
 - Automatik-Regeln und Abläufe mit Werten, Bedingungen und Wiederholungen
 
-**Noch nicht enthalten:** VST-Effekte, ASIO, Ausgabe über SDI-Karten, Ton aus Webseiten, Rückmeldung an MIDI-Lämpchen.
+**Neu in 0.3.0:** Ton aus Webseiten · VST3-Effekte (64 Bit) in jedem Tonkanal · ASIO-Geräte als Eingang, Abhörweg und Bus-Ausgang · Ausgabe über SDI-/HDMI-Karten der DeckLink-Familie (Treiber „Desktop Video“ nötig) · Lämpchen an MIDI-Pulten zeigen den Zustand.
+
+Die SDI-Ausgabe ist gegen einen Nachbau der Schnittstelle geprüft, noch nicht mit einer echten Karte. VST- und ASIO-Teile laufen in eigenen Hilfsprozessen: Stürzt dort etwas ab, geht die Sendung weiter.
 
 Das Programm ist eine eigenständige Neuentwicklung. Es enthält keinen Code, keine Grafiken und keine Texte
 anderer Bildmischer-Programme.

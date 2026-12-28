@@ -13,9 +13,23 @@ pub fn own_exe(args: &[&str]) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000);
+        c.creation_flags(0x0800_0000 | 0x8000);
     }
     c
+}
+
+/// Sound must not wait for other work: this thread goes first from now on.
+pub fn urgent() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(t: isize, p: i32) -> i32;
+        }
+        // SAFETY: changes only the calling thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), 15) };
+    }
 }
 
 /// Ties `c` (and everything it starts) to this program: Windows ends it together with TakeDeck.

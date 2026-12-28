@@ -344,9 +344,10 @@ impl MixerApp {
                     add(format!("Mehrfach · {}", t.label), e);
                 }
             }
+            let n = self.settings.outputs.len().max(1);
             for (k, o) in self.net_outs.iter().enumerate() {
                 if let Some(e) = o.as_ref().and_then(|o| o.enc.as_ref()) {
-                    add(format!("SRT Ausgang {}", k + 1), e);
+                    add(format!("{} Ausgang {}", if k < n { "SRT" } else { "SDI" }, k % n + 1), e);
                 }
             }
             v
@@ -355,7 +356,8 @@ impl MixerApp {
             let mut v = Vec::new();
             for (k, o) in self.net_outs.iter().enumerate() {
                 if let Some(o) = o {
-                    v.push([format!("Ausgang {}", k + 1), o.state.clone()]);
+                    let n = self.settings.outputs.len().max(1);
+                    v.push([format!("Ausgang {} · {}", k % n + 1, if k < n { "SRT" } else { "SDI" }), o.state.clone()]);
                 }
             }
             for (name, st, _) in self.stream_states() {

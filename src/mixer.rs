@@ -1615,8 +1615,8 @@ impl MixerApp {
             if self.midi.is_none() && !wanted.is_empty() {
                 match crate::midi::Desk::open(&wanted) {
                     Ok(d) => {
+                        self.midi_status = if d.has_lamps() || !self.settings.midi_lamps { String::new() } else { "verbunden – dieses Gerät hat keinen Rückweg, Lämpchen bleiben daher aus".into() };
                         self.midi = Some(d);
-                        self.midi_status.clear();
                     }
                     Err(e) => self.midi_status = e,
                 }
@@ -2094,7 +2094,7 @@ impl MixerApp {
         wanted.extend(self.delay_bufs.values().map(|b| b.1));
         wanted.extend(self.scope_key());
         self.off_plain = wanted.clone();
-        wanted.extend(self.settings.outputs.iter().filter(|o| o.ndi || o.omt || o.srt).map(|o| self.out_key(o)));
+        wanted.extend(self.settings.outputs.iter().filter(|o| o.ndi || o.omt || o.srt || o.sdi).map(|o| self.out_key(o)));
         wanted.extend(self.stream_off.iter().copied());
         wanted.extend(self.mc_off.iter().copied());
         let recs = [self.rec_enc.is_some(), self.rec_enc2.is_some()];
@@ -2145,11 +2145,13 @@ impl MixerApp {
             return;
         }
         self.sync_off_jobs();
-        let n = self.settings.outputs.len();
-        self.net_outs.resize_with(n, || None);
-        for i in 0..n {
-            let o = self.settings.outputs[i].clone();
-            if !o.srt {
+        let count = self.settings.outputs.len();
+        // first all outputs by SRT, then all by SDI card
+        self.net_outs.resize_with(count * 2, || None);
+        for i in 0..count * 2 {
+            let o = self.settings.outputs[i % count].clone();
+            let card = i >= count;
+            if !(if card { o.sdi } else { o.srt }) {
                 if let Some(old) = self.net_outs[i].take() {
                     if let Some(e) = old.enc {
                         e.stop();
@@ -2157,9 +2159,13 @@ impl MixerApp {
                 }
                 continue;
             }
-            let target = o.srt_target();
+            let target = match card {
+                true if o.sdi_device.is_empty() => Err("Bitte unter ⚙ die SDI-Karte wählen".to_string()),
+                true => Ok(crate::sdi::target(&o.sdi_device, o.sdi_mode)),
+                false => o.srt_target(),
+            };
             let ok = self.out_key(&o);
-            let key = format!("{ok:?}|{target:?}|{}|{}|{}|{}|{}", o.srt_quality, o.srt_hw, o.srt_lowpower, o.audio, o.boost);
+            let key = if card { format!("{ok:?}|{target:?}|{}|{}|{}", o.audio, o.boost, self.fps()) } else { format!("{ok:?}|{target:?}|{}|{}|{}|{}|{}", o.srt_quality, o.srt_hw, o.srt_lowpower, o.audio, o.boost) };
             if self.net_outs[i].as_ref().is_some_and(|x| x.key != key) {
                 if let Some(e) = self.net_outs[i].take().and_then(|x| x.enc) {
                     e.stop();
@@ -2220,6 +2226,10 @@ impl MixerApp {
         }
         let (w, h) = (key.1, key.2);
         let fps = self.fps();
+        if target.starts_with("sdi:") {
+            let sound = self.out_sound(o);
+            return Encoder::start("", w, h, fps, slot, Some(sound), vec!["-pix_fmt".into(), "yuv420p".into()], target.to_string());
+        }
         let gop = format!("{}", (fps * 2.0).round() as u32);
         let (_, vk, ak, hevc) = settings::SRT_QUALITY[o.srt_quality.min(settings::SRT_QUALITY.len() - 1)];
         let hw = if o.srt_hw { crate::extras::hw_encoders().flatten() } else { None };
@@ -2350,6 +2360,9 @@ impl MixerApp {
                 let mut parts: Vec<String> = Vec::new();
                 if let Some(o) = self.net_outs.get(i).and_then(|o| o.as_ref()) {
                     parts.push(format!("SRT {}", o.state));
+                }
+                if let Some(o) = self.net_outs.get(self.settings.outputs.len() + i).and_then(|o| o.as_ref()) {
+                    parts.push(format!("SDI {}", o.state));
                 }
                 for p in 0..2u8 {
                     if let Some((_, s)) = self.net_sends.get(&(i, p)) {
@@ -3402,11 +3415,27 @@ impl MixerApp {
                     self.open_settings(*p);
                 }
             }
+            "ausgang" => {
+                self.open_settings(Page::Ausgaenge);
+                if let Some(o) = self.draft.as_mut().and_then(|d| d.outputs.get_mut(n)) {
+                    o.open = true;
+                }
+            }
             "quelle" => {
                 self.editing = self.preview;
                 self.edit_tab = n;
             }
             "ton" => self.fx_window = Some(FxTarget::Out(0)),
+            "effekte" => {
+                self.fx_window = Some(FxTarget::Input(n as u32));
+                self.fx_tab = 1;
+            }
+            // the own window of an input's first VST3 effect
+            "effekt" => {
+                if let Some(h) = self.get(Some(n as u32)).and_then(|i| i.vst.first()).and_then(|v| crate::vst::get(v.uid)) {
+                    h.show("Effekt");
+                }
+            }
             "neu" => self.show_add = true,
             "hilfe" => self.show_help = true,
             "stream" => self.show_stream = true,

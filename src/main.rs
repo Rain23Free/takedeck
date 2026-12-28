@@ -14,6 +14,7 @@ mod midi;
 mod mixer;
 mod netvideo;
 mod ptz;
+mod sdi;
 mod settings;
 mod social;
 mod sources;
@@ -36,6 +37,8 @@ static MEMORY: pool::Pool = pool::Pool::new();
 /// TakeDeck starts itself once more for drivers of other makers, so that their crashes stay outside.
 fn helper(args: &[String]) -> bool {
     match (args.first().map(|a| a.as_str()), args.get(1)) {
+        (Some("--sdi"), Some(_)) => sdi::host(&args[1..]),
+        (Some("--sdi-list"), _) => sdi::list(),
         (Some("--asio"), Some(name)) => asio::host(name, false),
         (Some("--asio-info"), Some(name)) => asio::host(name, true),
         (Some("--vst"), Some(file)) => vst::host(file, Some(args.get(2).map_or("", |c| c.as_str()))),

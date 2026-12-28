@@ -362,7 +362,17 @@ pub fn sync<'a>(cfgs: impl Iterator<Item = &'a mut VstCfg>) {
             c.uid = new_uid(); // copied source: gets an effect of its own
         }
         used.push(c.uid);
-        let h = all.entry(c.uid).or_insert_with(|| start(c));
+        let mut h = all.entry(c.uid).or_insert_with(|| start(c)).clone();
+        let other = {
+            let s = h.state.lock().unwrap();
+            h.seen.load(Ordering::Relaxed) == s.0 && c.state != s.1
+        };
+        if other {
+            // another project was opened: same effect, other settings
+            h.end.store(true, Ordering::Relaxed);
+            h = start(c);
+            all.insert(c.uid, h.clone());
+        }
         let s = h.state.lock().unwrap();
         if h.seen.swap(s.0, Ordering::Relaxed) != s.0 {
             c.state = s.1.clone();
@@ -738,8 +748,6 @@ mod win {
         fn GetProcAddress(m: P, name: *const c_char) -> P;
         fn GetLastError() -> u32;
         fn GetModuleHandleW(name: *const u16) -> P;
-        fn GetCurrentThread() -> P;
-        fn SetThreadPriority(t: P, p: i32) -> i32;
         fn SetErrorMode(m: u32) -> u32;
     }
     #[link(name = "ole32")]
@@ -762,6 +770,8 @@ mod win {
         if !p.exists() {
             return Err(format!("Die Effekt-Datei fehlt: {file}. Den Effekt neu installieren oder entfernen."));
         }
+        // only a full path is looked up in one place
+        p = std::path::absolute(&p).unwrap_or(p);
         let m = LoadLibraryExW(crate::asio::win::wide(&p.to_string_lossy()).as_ptr(), std::ptr::null_mut(), 8);
         if m.is_null() {
             return Err(match GetLastError() {
@@ -865,7 +875,6 @@ mod win {
     struct Effect {
         comp: ComPtr<IComponent>,
         ctrl: Option<ComPtr<IEditController>>,
-        shared: Arc<Shared>,
         out: Out,
         last: Vec<u8>,
     }
@@ -967,7 +976,7 @@ mod win {
         if let Some(c) = &ctrl {
             c.setComponentHandler(handler.as_ptr());
         }
-        let mut fx = Effect { comp, ctrl, shared: shared.clone(), out: out.clone(), last: vec![] };
+        let mut fx = Effect { comp, ctrl, out: out.clone(), last: vec![] };
         let mut input = std::io::stdin();
         if let Some((b'S', s)) = unpack(&mut input) {
             fx.restore(&s);
@@ -985,7 +994,7 @@ mod win {
         std::thread::spawn(move || {
             let sound = sound;
             let Sendable(mut sound) = sound;
-            SetThreadPriority(GetCurrentThread(), 15);
+            crate::tie::urgent();
             while let Some((kind, b)) = unpack(&mut input) {
                 if kind == b'A' && b.len() >= 4 {
                     let mut v: Vec<f32> = floats(&b[4..]).collect();
@@ -1704,6 +1713,18 @@ mod tests {
         sync(l.iter_mut());
         assert_ne!(l[0].uid, l[1].uid);
         assert!(get(l[1].uid).is_some());
+        // other settings from outside (a project was opened): the effect takes them over
+        let mut v = vec![8u8, 0, 0, 0];
+        v.extend(0.125f64.to_le_bytes());
+        l[1].state = crate::browser::base64(&v).into();
+        sync(l.iter_mut());
+        let h = get(l[1].uid).unwrap();
+        ready(&h);
+        let mut b = [0.8f32; 480];
+        h.run(&mut b);
+        assert!((b[3] - 0.1).abs() < 1e-6);
+        sync(l.iter_mut());
+        assert!(Arc::ptr_eq(&h, &get(l[1].uid).unwrap()));
         sync([].into_iter());
         assert!(get(l[1].uid).is_none());
     }

@@ -411,7 +411,7 @@ impl Page {
     pub fn label(self) -> &'static str {
         match self {
             Page::Darstellung => "Bild & Farben",
-            Page::Ausgaenge => "Netzwerk-Ausgänge",
+            Page::Ausgaenge => "Ausgänge",
             Page::Optionen => "Bedienung",
             Page::Leistung => "Leistung",
             Page::Decoder => "Wiedergabe",
@@ -525,6 +525,10 @@ pub struct OutputCfg {
     pub ndi: bool,
     pub omt: bool,
     pub srt: bool,
+    /// Out of an SDI card (see `sdi`).
+    pub sdi: bool,
+    pub sdi_device: String,
+    pub sdi_mode: usize,
     /// Own SRT address (older settings / experts); used when no port is set.
     pub srt_url: String,
     pub srt_latency: u32,
@@ -563,6 +567,9 @@ impl Default for OutputCfg {
             ndi: false,
             omt: false,
             srt: false,
+            sdi: false,
+            sdi_device: String::new(),
+            sdi_mode: 0,
             srt_url: String::new(),
             srt_latency: 120,
             input: 0,
@@ -1358,6 +1365,11 @@ fn output_details(ui: &mut Ui, i: usize, o: &mut OutputCfg, advanced: bool, hw_t
         });
         ui.add_space(6.0);
         ui.separator();
+        ui.checkbox(&mut o.sdi, RichText::new("SDI-Karte").strong());
+        if o.sdi {
+            crate::sdi::ui(ui, i, &mut o.sdi_device, &mut o.sdi_mode);
+        }
+        ui.separator();
         ui.checkbox(&mut o.srt, RichText::new("SRT senden").strong());
         ui.add_enabled_ui(o.srt, |ui| {
             egui::Grid::new(("osrt", i)).num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
@@ -1660,7 +1672,7 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
             }
         }
         Page::Ausgaenge => {
-            note(ui, "Acht Netzwerk-Ausgänge senden dauerhaft Bild und Ton per SRT – an einen zweiten Rechner, Regie-Monitor, Streaming-Gerät oder in OBS/VLC. Ein Ausgang kann die Sendung, die Vorschau oder eine einzelne Quelle (z. B. eine Kamera ohne Einblendungen) zeigen.");
+            note(ui, "Acht Ausgänge senden dauerhaft Bild und Ton über eine SDI-Karte oder per NDI, OMT und SRT – an einen zweiten Rechner, Regie-Monitor, Streaming-Gerät oder in OBS/VLC. Ein Ausgang kann die Sendung, die Vorschau oder eine einzelne Quelle (z. B. eine Kamera ohne Einblendungen) zeigen.");
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 for (t, name) in ["Ausgänge 1–4", "Ausgänge 5–8"].iter().enumerate() {
@@ -1713,8 +1725,14 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
                         if ui.add(srt).on_hover_text("Senden per SRT ein-/ausschalten").clicked() {
                             o.srt = !o.srt;
                         }
+                        let sdi = egui::Button::new(RichText::new("SDI").strong()).min_size(vec2(44.0, 24.0)).fill(if o.sdi { Color32::from_rgb(40, 150, 90) } else { Color32::from_gray(55) });
+                        if ui.add(sdi).on_hover_text("Über eine SDI-/HDMI-Karte (DeckLink-Familie) ausgeben. Karte und Format stehen unter ⚙.").clicked() {
+                            o.sdi = !o.sdi;
+                            // choose the card right away
+                            o.open |= o.sdi;
+                        }
                     });
-                    if ui.button("⚙").on_hover_text("Ton, Transparenz, Auflösung, OMT-Qualität und SRT-Einstellungen").clicked() {
+                    if ui.button("⚙").on_hover_text("Ton, Transparenz, Auflösung, OMT-Qualität, SDI- und SRT-Einstellungen").clicked() {
                         o.open = !o.open;
                     }
                     ui.add(egui::TextEdit::singleline(&mut o.label).desired_width(130.0).hint_text("z. B. Regie"));
@@ -2528,7 +2546,7 @@ pub fn page_ui(ui: &mut Ui, page: Page, s: &mut Settings, advanced: bool, info: 
             ui.label(RichText::new("TakeDeck").size(26.0).strong().color(Color32::from_rgb(120, 180, 255)));
             ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
             ui.add_space(8.0);
-            ui.label(format!("Eigener Live-Bildmischer: Kameras, Mikrofone, Video- und Musikdateien, Bildschirm, bewegte Webseiten, Netzwerk-Streams, Bilder, Diashow, Titel, Laufschrift, Countdown, Bild-im-Bild · {} Übergänge und 8 Stinger · 8 Einblendungen · Wiederholung mit mehreren Kameras und Zeitlupe · Greenscreen, Farbkorrektur und Farbtabellen (LUT) · Tonmischer mit 7 Bussen, Rauschsperre, Kompressor, Lärmunterdrückung und Lautheitsmessung · Messgeräte für Bild und Ton · Aufnahme, Mehrfach-Aufnahme, Livestream an 5 Ziele, 8 Netzwerk-Ausgänge, virtuelle Kamera · Fernsteuerung und Signallicht im Browser, Text-Steuerung, MIDI · Schwenkkameras (VISCA) · Abläufe mit Bedingungen, Automatik-Regeln, Ablaufliste.", crate::mixer::trans_count()));
+            ui.label(format!("Eigener Live-Bildmischer: Kameras, Mikrofone, Video- und Musikdateien, Bildschirm, bewegte Webseiten mit Ton, Netzwerk-Streams, Bilder, Diashow, Titel, Laufschrift, Countdown, Bild-im-Bild · {} Übergänge und 8 Stinger · 8 Einblendungen · Wiederholung mit mehreren Kameras und Zeitlupe · Greenscreen, Farbkorrektur und Farbtabellen (LUT) · Tonmischer mit 7 Bussen, Rauschsperre, Kompressor, Lärmunterdrückung und Lautheitsmessung, VST3-Effekte, ASIO · Messgeräte für Bild und Ton · Aufnahme, Mehrfach-Aufnahme, Livestream an 5 Ziele, 8 Ausgänge (SDI-Karte, NDI, OMT, SRT), virtuelle Kamera · Fernsteuerung und Signallicht im Browser, Text-Steuerung, MIDI mit Lämpchen · Schwenkkameras (VISCA) · Abläufe mit Bedingungen, Automatik-Regeln, Ablaufliste.", crate::mixer::trans_count()));
             ui.label("Gebaut mit Rust und egui.");
             ui.add_space(8.0);
             note(ui, &format!("Einstellungen liegen in: {}", Settings::file().display()));

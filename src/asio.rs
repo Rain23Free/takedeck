@@ -97,6 +97,7 @@ fn open(driver: &str, add: impl FnOnce(&Dev, u64)) -> Tap {
     all.insert(driver.into(), dev.clone());
     let (d, name) = (dev.clone(), driver.to_string());
     std::thread::spawn(move || {
+        crate::tie::urgent();
         while !d.end.load(Ordering::Relaxed) {
             #[cfg(test)]
             d.starts.fetch_add(1, Ordering::Relaxed);
@@ -689,7 +690,9 @@ pub mod win {
         RESET.store(false, Ordering::Relaxed);
         PLAY.lock().unwrap().clear();
         let chunk = block * outs.len();
+        crate::tie::urgent();
         std::thread::spawn(move || {
+            crate::tie::urgent();
             let mut input = input;
             let mut b = vec![0u8; chunk.max(1) * 4];
             while chunk > 0 && input.read_exact(&mut b).is_ok() {
@@ -774,6 +777,7 @@ mod tests {
         let (run, bufs, name, rate) = (f.run.clone(), f.bufs.lock().unwrap().clone(), f.name.clone(), *f.rate.lock().unwrap());
         let cb = &*(f.cb.load(Ordering::SeqCst) as *const Callbacks);
         std::thread::spawn(move || {
+            crate::tie::urgent();
             let t = Instant::now();
             let mut n = 0u64;
             let mut loops = [[0f32; 2]; N];
@@ -938,6 +942,7 @@ mod tests {
             let feeder = {
                 let (stop, play) = (stop.clone(), play.clone());
                 std::thread::spawn(move || {
+                    crate::tie::urgent();
                     let (t, mut n) = (Instant::now(), 0u64);
                     while !stop.load(Ordering::Relaxed) {
                         while (n as f64) < t.elapsed().as_secs_f64() * 48_000.0 {

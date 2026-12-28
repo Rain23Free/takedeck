@@ -1023,7 +1023,14 @@ impl Encoder {
             None => None,
         };
         cmd.args(hd_colors(out)).arg("-y").arg(&target).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        if let Some(mut c) = crate::sdi::command(&target, w, h, fps, video, listener.as_ref().and_then(|l| l.local_addr().ok()).map_or(0, |a| a.port())) {
+            #[cfg(windows)]
+            c.creation_flags(0x0800_0000 | 0x8000);
+            c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+            cmd = c;
+        }
         let mut child = cmd.spawn().map_err(spawn_err)?;
+        crate::tie::tie(&child);
         let mut stdin = child.stdin.take().ok_or("keine Verbindung zu ffmpeg")?;
         let log: Log = Arc::new(Mutex::new(Vec::new()));
         let progress = Arc::new(AtomicBool::new(false));
